@@ -430,13 +430,22 @@ pub use shap_simd::{
     shap_vec_contract_quad_add, shap_vec_outer_init,
 };
 pub use vector_hist::{
-    VectorUnconstrainedSplitWinner, accum_vector_bundle_raw_contiguous,
-    accum_vector_bundle_raw_indexed, accumulate_oblivious_cell_unconstrained_gains,
-    build_vector_column_histogram_contiguous, build_vector_column_histogram_indexed,
-    gather_vector_grads_indexed, merge_vector_histograms_in_place, pack_vector_grads_interleaved,
+    ChannelSample, SplitSufficientStatsF64, SufficientStatsF64, VectorUnconstrainedSplitWinner,
+    accum_channel_bundle_raw_contiguous, accum_channel_bundle_raw_indexed,
+    accum_vector_bundle_raw_contiguous, accum_vector_bundle_raw_indexed,
+    accumulate_indexed_sums_f64, accumulate_leaf_stats_by_id_f64,
+    accumulate_oblivious_cell_unconstrained_gains, accumulate_split_stats_f64,
+    build_channel_bundle_histograms_contiguous, build_channel_bundle_histograms_indexed,
+    build_channel_bundle_subfeature_histogram_indexed, build_channel_column_histogram_contiguous,
+    build_channel_column_histogram_indexed, build_vector_column_histogram_contiguous,
+    build_vector_column_histogram_indexed, gather_channel_values_indexed,
+    gather_vector_grads_indexed, merge_channel_histograms_in_place,
+    merge_vector_histograms_in_place, pack_channel_values_interleaved,
+    pack_vector_grads_interleaved, reconstruct_channel_most_freq_bin,
     reconstruct_vector_most_freq_bin, scan_vector_unconstrained_numerical_split,
-    subtract_vector_histograms, subtract_vector_histograms_in_place, sum_vector_grads_contiguous,
-    sum_vector_grads_indexed,
+    subtract_channel_histograms, subtract_channel_histograms_in_place, subtract_vector_histograms,
+    subtract_vector_histograms_in_place, sum_channel_values_contiguous, sum_channel_values_indexed,
+    sum_vector_grads_contiguous, sum_vector_grads_indexed,
 };
 
 #[cfg(test)]

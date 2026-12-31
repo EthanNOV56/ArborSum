@@ -13,7 +13,10 @@
 use core::any::TypeId;
 use core::ops::Range;
 
-use crate::dataset::{BundledColumn, FeatureColumn, FeatureColumnMeta, INACTIVE_BUNDLE_BIN_SLOT};
+use crate::dataset::{
+    BundledColumn, EfbSubFeature, FeatureBundle, FeatureColumn, FeatureColumnMeta,
+    INACTIVE_BUNDLE_BIN_SLOT,
+};
 use crate::error::{ArborError, Result};
 use crate::kernels::histogram::{
     CANCELLATION_MG_SQ_LIMIT, CANCELLATION_R2_SAFE, CANCELLATION_RATIO_LIMIT, KernelBackend,
@@ -21,6 +24,12 @@ use crate::kernels::histogram::{
     invalid_bin_error, merge_histograms, oob_row_error, subtract_histograms,
     subtract_histograms_in_place, unpack_u4_nibble,
 };
+use crate::partition::{
+    DECISION_BLOCK_ROWS, PartitionColumn, ResolvedPartitionBackend, SplitDecision,
+    build_column_u8_lut, eval_block_dispatch,
+};
+#[cfg(target_arch = "x86_64")]
+use crate::partition::{is_avx2_available, is_partition_avx512_available};
 use crate::types::{GradHess, GradHessF64, GradSample, HistBin};
 
 /// Winning split returned by [`scan_vector_unconstrained_numerical_split`].
@@ -14097,6 +14106,8301 @@ pub fn accumulate_oblivious_cell_unconstrained_gains_with_missing(
     Ok(())
 }
 
+// ============================================================================
+// General C-Channel f64 Histogram Kernels & 27B Sufficient-Statistic Primitives
+// ============================================================================
+
+mod private_channel {
+    pub trait Sealed {}
+    impl Sealed for f32 {}
+    impl Sealed for f64 {}
+}
+
+/// Sealed per-row channel element type (`f32` or `f64`) accumulated into `f64` histogram sums.
+pub trait ChannelSample: Copy + Default + Send + Sync + 'static + private_channel::Sealed {
+    /// Widens `self` losslessly to IEEE-754 `f64`.
+    fn to_f64(self) -> f64;
+}
+
+impl ChannelSample for f32 {
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        f64::from(self)
+    }
+}
+
+impl ChannelSample for f64 {
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        self
+    }
+}
+
+/// Aggregated first-order sufficient statistics `(count, sum_w, sum_wy)` in `f64`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SufficientStatsF64 {
+    /// Number of accumulated row entries (`0..=u32::MAX`).
+    pub count: u32,
+    /// Sum of sample weights (`f64::from(count)` when unweighted).
+    pub sum_w: f64,
+    /// Weighted target sum `\sum_i w_i * y_i` (`\sum_i y_i` when unweighted).
+    pub sum_wy: f64,
+}
+
+/// Simultaneous left/right child sufficient statistics for a candidate binary split.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SplitSufficientStatsF64 {
+    /// Sample count routed to the left child (`SplitDecision::eval_bin == true`).
+    pub left_count: u32,
+    /// Sum of sample weights routed to the left child.
+    pub left_sum_w: f64,
+    /// Weighted target sum routed to the left child.
+    pub left_sum_wy: f64,
+    /// Sample count routed to the right child (`SplitDecision::eval_bin == false`).
+    pub right_count: u32,
+    /// Sum of sample weights routed to the right child.
+    pub right_sum_w: f64,
+    /// Weighted target sum routed to the right child.
+    pub right_sum_wy: f64,
+}
+
+/// Half-L1d (`16 KiB` = `2,048` `f64`s) stack tile capacity preserving L1d residency under
+/// 2-way SMT and eliminating power-of-two 4 KiB set-associativity conflicts at large `C`.
+#[cfg(not(miri))]
+const CHANNEL_HIST_L1D_TILE_F64: usize = 2_048;
+#[cfg(miri)]
+const CHANNEL_HIST_L1D_TILE_F64: usize = 256;
+
+/// Stack tile size for vectorized `w * y` pre-multiply in [`accumulate_leaf_stats_by_id_f64`].
+const LEAF_STATS_TILE_LEN: usize = 256;
+
+#[inline]
+fn validate_c_channels(c_channels: usize) -> Result<()> {
+    if c_channels == 0 {
+        return Err(ArborError::InvalidConfig {
+            field: "c_channels",
+            reason: "c_channels must be >= 1".to_string(),
+        });
+    }
+    Ok(())
+}
+
+#[inline]
+fn validate_block_size(block_size: usize) -> Result<()> {
+    if block_size == 0 {
+        return Err(ArborError::InvalidConfig {
+            field: "block_size",
+            reason: "block_size must be >= 1".to_string(),
+        });
+    }
+    Ok(())
+}
+
+#[inline(always)]
+#[allow(unsafe_code)]
+fn as_f32_slice<S: ChannelSample>(s: &[S]) -> Option<&[f32]> {
+    if TypeId::of::<S>() == TypeId::of::<f32>() {
+        let ptr = s.as_ptr().cast::<f32>();
+        // SAFETY: `TypeId::of::<S>() == TypeId::of::<f32>()` proves `S` and `f32` are identical
+        // concrete types, so `ptr` references `s.len()` live initialized `f32` elements with exact
+        // provenance and lifetime.
+        Some(unsafe { core::slice::from_raw_parts(ptr, s.len()) })
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+#[allow(unsafe_code)]
+fn as_f64_slice<S: ChannelSample>(s: &[S]) -> Option<&[f64]> {
+    if TypeId::of::<S>() == TypeId::of::<f64>() {
+        let ptr = s.as_ptr().cast::<f64>();
+        // SAFETY: `TypeId::of::<S>() == TypeId::of::<f64>()` proves `S` and `f64` are identical
+        // concrete types, so `ptr` references `s.len()` live initialized `f64` elements with exact
+        // provenance and lifetime.
+        Some(unsafe { core::slice::from_raw_parts(ptr, s.len()) })
+    } else {
+        None
+    }
+}
+
+/// Returns `true` (`SubtractionStatus::NeedsRecompute`) iff `diff = parent - sub` is non-finite
+/// or lost more than 20 bits (`2^20 = 1,048,576.0`) of significand relative to
+/// `max(|parent|, |sub|)`.
+#[inline]
+pub(crate) fn check_channel_cancellation_f64(parent: f64, sub: f64, diff: f64) -> bool {
+    if !diff.is_finite() {
+        return true;
+    }
+    let max_mag = parent.abs().max(sub.abs());
+    matches!(
+        max_mag.partial_cmp(&(CANCELLATION_RATIO_LIMIT * diff.abs())),
+        None | Some(core::cmp::Ordering::Greater)
+    )
+}
+
+#[inline]
+fn should_tile_channels(nb: usize, c_channels: usize, len: usize) -> bool {
+    nb > 0
+        && nb <= CHANNEL_HIST_L1D_TILE_F64 / 8
+        && nb.saturating_mul(c_channels) > CHANNEL_HIST_L1D_TILE_F64
+        && len > nb
+}
+
+#[inline]
+const fn channel_tile_width(nb: usize) -> usize {
+    let raw = (CHANNEL_HIST_L1D_TILE_F64 / nb) & !7;
+    if raw < 8 { 8 } else { raw }
+}
+
+#[inline]
+fn canonicalize_signed_zero(x: f64) -> f64 {
+    if x == 0.0 { 0.0 } else { x }
+}
+
+#[inline]
+fn reduce_8_f64_scalar(a: [f64; 8]) -> f64 {
+    ((a[0] + a[4]) + (a[2] + a[6])) + ((a[1] + a[5]) + (a[3] + a[7]))
+}
+
+#[inline]
+fn resolve_partition_backend_for_kernel(resolved: KernelBackend) -> ResolvedPartitionBackend {
+    match resolved {
+        #[cfg(target_arch = "x86_64")]
+        KernelBackend::Avx512 => {
+            if is_partition_avx512_available() {
+                ResolvedPartitionBackend::Avx512
+            } else if is_avx2_available() {
+                ResolvedPartitionBackend::Avx2
+            } else {
+                ResolvedPartitionBackend::Scalar
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        KernelBackend::Avx2 => ResolvedPartitionBackend::Avx2,
+        _ => ResolvedPartitionBackend::Scalar,
+    }
+}
+
+/// Zero-allocation effective bundle LUT handling optional `active_sub_flags` masking.
+enum ChannelEffectiveLut<'a> {
+    Direct(&'a [u32]),
+    FilteredU16 {
+        lut: &'a [u32],
+        flags: &'a [bool],
+        subs: &'a [EfbSubFeature],
+    },
+}
+
+impl ChannelEffectiveLut<'_> {
+    #[inline]
+    fn resolve(&self, context: &'static str, eb: usize) -> Result<u32> {
+        match self {
+            Self::Direct(lut) => lut.get(eb).copied().ok_or_else(|| ArborError::InvalidData {
+                context,
+                reason: format!("bundle bin {eb} out of bounds for lut len {}", lut.len()),
+            }),
+            Self::FilteredU16 { lut, flags, subs } => {
+                let &rel_u32 = lut.get(eb).ok_or_else(|| ArborError::InvalidData {
+                    context,
+                    reason: format!("bundle bin {eb} out of bounds for lut len {}", lut.len()),
+                })?;
+                if rel_u32 == INACTIVE_BUNDLE_BIN_SLOT || eb == 0 {
+                    return Ok(INACTIVE_BUNDLE_BIN_SLOT);
+                }
+                let eb_u16 = eb as u16;
+                let sub_idx = subs.partition_point(|s| s.bin_offset <= eb_u16);
+                if sub_idx > 0 {
+                    let idx = sub_idx - 1;
+                    let sub = subs[idx];
+                    if eb_u16 < sub.bin_offset + sub.span() && !flags[idx] {
+                        return Ok(INACTIVE_BUNDLE_BIN_SLOT);
+                    }
+                }
+                Ok(rel_u32)
+            }
+        }
+    }
+}
+
+#[inline]
+fn channel_active_sub_rel_off(
+    context: &'static str,
+    sub_idx: usize,
+    sub: &EfbSubFeature,
+    eb_to_rel_slot_bin: &[u32],
+    c_channels: usize,
+    group_sums_len: usize,
+    group_counts_len: usize,
+) -> Result<(usize, usize)> {
+    let eb0 = usize::from(sub.bin_offset);
+    let dst0 = eb_to_rel_slot_bin[eb0];
+    if dst0 == INACTIVE_BUNDLE_BIN_SLOT {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!(
+                "active sub-feature {sub_idx} (feature {}) has INACTIVE_BUNDLE_BIN_SLOT at eb={eb0}",
+                sub.feature
+            ),
+        });
+    }
+    let b0 = usize::from(sub.most_freq_bin == 0);
+    let Some(rel_off) = (dst0 as usize).checked_sub(b0) else {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!(
+                "invalid eb_to_rel_slot_bin[{eb0}] = {dst0} for sub-feature {sub_idx} with most_freq_bin={}",
+                sub.most_freq_bin
+            ),
+        });
+    };
+    let nb = usize::from(sub.num_bins);
+    let Some(rel_end) = rel_off.checked_add(nb) else {
+        return Err(ArborError::InvalidData {
+            context,
+            reason: format!("rel_off ({rel_off}) + num_bins ({nb}) overflows usize"),
+        });
+    };
+    let needed_sums = checked_mul_len(context, rel_end, c_channels)?;
+    if group_sums_len < needed_sums {
+        return Err(ArborError::ShapeMismatch {
+            context,
+            expected: needed_sums,
+            actual: group_sums_len,
+        });
+    }
+    if group_counts_len < rel_end {
+        return Err(ArborError::ShapeMismatch {
+            context,
+            expected: rel_end,
+            actual: group_counts_len,
+        });
+    }
+    Ok((rel_off, rel_end))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_channel_bundle_active_slices(
+    context: &'static str,
+    bundle: &FeatureBundle,
+    eb_to_rel_slot_bin: &[u32],
+    active_sub_flags: Option<&[bool]>,
+    c_channels: usize,
+    group_sums: &mut [f64],
+    group_counts: &mut [u32],
+) -> Result<(bool, bool)> {
+    let total = usize::from(bundle.total_bins());
+    if eb_to_rel_slot_bin.len() != total {
+        return Err(ArborError::ShapeMismatch {
+            context,
+            expected: total,
+            actual: eb_to_rel_slot_bin.len(),
+        });
+    }
+    let subs = bundle.sub_features();
+    if let Some(flags) = active_sub_flags
+        && flags.len() != subs.len()
+    {
+        return Err(ArborError::ShapeMismatch {
+            context,
+            expected: subs.len(),
+            actual: flags.len(),
+        });
+    }
+    let mut any_active = false;
+    let mut has_inactive = false;
+    for (sub_idx, sub) in subs.iter().enumerate() {
+        if active_sub_flags.is_some_and(|flags| !flags[sub_idx]) {
+            has_inactive = true;
+            continue;
+        }
+        any_active = true;
+        let (rel_off, rel_end) = channel_active_sub_rel_off(
+            context,
+            sub_idx,
+            sub,
+            eb_to_rel_slot_bin,
+            c_channels,
+            group_sums.len(),
+            group_counts.len(),
+        )?;
+        group_sums[rel_off * c_channels..rel_end * c_channels].fill(0.0);
+        group_counts[rel_off..rel_end].fill(0);
+    }
+    Ok((any_active, has_inactive))
+}
+
+fn build_channel_effective_lut<'a>(
+    bundle: &'a FeatureBundle,
+    eb_to_rel_slot_bin: &'a [u32],
+    active_sub_flags: Option<&'a [bool]>,
+    has_inactive: bool,
+    masked_u8_scratch: &'a mut [u32; 256],
+) -> ChannelEffectiveLut<'a> {
+    let Some(flags) = active_sub_flags else {
+        return ChannelEffectiveLut::Direct(eb_to_rel_slot_bin);
+    };
+    if !has_inactive {
+        return ChannelEffectiveLut::Direct(eb_to_rel_slot_bin);
+    }
+    let total = usize::from(bundle.total_bins());
+    if total <= 256 {
+        masked_u8_scratch[..total].copy_from_slice(eb_to_rel_slot_bin);
+        masked_u8_scratch[0] = INACTIVE_BUNDLE_BIN_SLOT;
+        for (sub_idx, sub) in bundle.sub_features().iter().enumerate() {
+            if !flags[sub_idx] {
+                let start = usize::from(sub.bin_offset);
+                let end = start + usize::from(sub.span());
+                masked_u8_scratch[start..end].fill(INACTIVE_BUNDLE_BIN_SLOT);
+            }
+        }
+        return ChannelEffectiveLut::Direct(&masked_u8_scratch[..total]);
+    }
+    ChannelEffectiveLut::FilteredU16 {
+        lut: eb_to_rel_slot_bin,
+        flags,
+        subs: bundle.sub_features(),
+    }
+}
+
+// ============================================================================
+// Pure Safe Scalar Reference Implementations (General C-Channel & 27B Stats)
+// ============================================================================
+
+#[inline(always)]
+fn accum_channel_row_scalar<S: ChannelSample>(
+    sums: &mut [f64],
+    dst_off: usize,
+    src: &[S],
+    src_off: usize,
+    c_len: usize,
+) {
+    let dst = &mut sums[dst_off..dst_off + c_len];
+    let s = &src[src_off..src_off + c_len];
+    for c in 0..c_len {
+        dst[c] += s[c].to_f64();
+    }
+}
+
+fn pack_channel_values_interleaved_scalar<S: ChannelSample>(
+    channel_major: &[S],
+    n_rows: usize,
+    c_channels: usize,
+    out_row_major: &mut [S],
+) {
+    if c_channels == 1 {
+        out_row_major.copy_from_slice(channel_major);
+        return;
+    }
+    for row in 0..n_rows {
+        let base = row * c_channels;
+        for c in 0..c_channels {
+            out_row_major[base + c] = channel_major[c * n_rows + row];
+        }
+    }
+}
+
+fn gather_channel_values_indexed_scalar<S: ChannelSample>(
+    row_channels: &[S],
+    indices: &[u32],
+    c_channels: usize,
+    out_ordered: &mut [S],
+) {
+    for (pos, &r) in indices.iter().enumerate() {
+        let s = (r as usize) * c_channels;
+        let d = pos * c_channels;
+        out_ordered[d..d + c_channels].copy_from_slice(&row_channels[s..s + c_channels]);
+    }
+}
+
+fn sum_channel_values_contiguous_scalar<S: ChannelSample>(
+    ordered_channels: &[S],
+    len: usize,
+    c_channels: usize,
+    block_size: usize,
+    out_sums: &mut [f64],
+) {
+    out_sums[..c_channels].fill(0.0);
+    if len == 0 {
+        return;
+    }
+    let bs = block_size.max(1);
+    let num_blocks = len.div_ceil(bs);
+    let mut local = [0.0_f64; 32];
+    for b in 0..num_blocks {
+        let s = b * bs;
+        let e = (s + bs).min(len);
+        let mut c_base = 0usize;
+        while c_base < c_channels {
+            let chunk_c = (c_channels - c_base).min(32);
+            local[..chunk_c].fill(0.0);
+            for pos in s..e {
+                let row_off = pos * c_channels + c_base;
+                for j in 0..chunk_c {
+                    local[j] += ordered_channels[row_off + j].to_f64();
+                }
+            }
+            for j in 0..chunk_c {
+                out_sums[c_base + j] += local[j];
+            }
+            c_base += chunk_c;
+        }
+    }
+}
+
+fn sum_channel_values_indexed_scalar<S: ChannelSample>(
+    row_channels: &[S],
+    indices: &[u32],
+    c_channels: usize,
+    block_size: usize,
+    out_sums: &mut [f64],
+) {
+    let len = indices.len();
+    out_sums[..c_channels].fill(0.0);
+    if len == 0 {
+        return;
+    }
+    let bs = block_size.max(1);
+    let num_blocks = len.div_ceil(bs);
+    let mut local = [0.0_f64; 32];
+    for b in 0..num_blocks {
+        let s = b * bs;
+        let e = (s + bs).min(len);
+        let mut c_base = 0usize;
+        while c_base < c_channels {
+            let chunk_c = (c_channels - c_base).min(32);
+            local[..chunk_c].fill(0.0);
+            for &r_u32 in &indices[s..e] {
+                let row_off = (r_u32 as usize) * c_channels + c_base;
+                for j in 0..chunk_c {
+                    local[j] += row_channels[row_off + j].to_f64();
+                }
+            }
+            for j in 0..chunk_c {
+                out_sums[c_base + j] += local[j];
+            }
+            c_base += chunk_c;
+        }
+    }
+}
+
+fn reconstruct_channel_most_freq_bin_scalar(
+    sums: &mut [f64],
+    counts: &mut [u32],
+    nb: usize,
+    mfb: usize,
+    c_channels: usize,
+    node_sums: &[f64],
+    node_count: u32,
+) -> SubtractionStatus {
+    let mut other_cnt = 0u64;
+    for (b, &c) in counts.iter().enumerate().take(nb) {
+        if b != mfb {
+            other_cnt += u64::from(c);
+        }
+    }
+    if other_cnt > u64::from(node_count) {
+        return SubtractionStatus::NeedsRecompute;
+    }
+    let mfb_cnt = node_count - (other_cnt as u32);
+    counts[mfb] = mfb_cnt;
+    let mfb_off = mfb * c_channels;
+    if mfb_cnt == 0 {
+        sums[mfb_off..mfb_off + c_channels].fill(0.0);
+        return SubtractionStatus::Exact;
+    }
+    if other_cnt == 0 {
+        for c in 0..c_channels {
+            let v = node_sums[c];
+            if !v.is_finite() {
+                return SubtractionStatus::NeedsRecompute;
+            }
+            sums[mfb_off + c] = v;
+        }
+        return SubtractionStatus::Exact;
+    }
+
+    for (c, &parent_c) in node_sums.iter().enumerate().take(c_channels) {
+        let mut other_sum = 0.0_f64;
+        for (b, &cnt) in counts.iter().enumerate().take(nb) {
+            if b != mfb && cnt > 0 {
+                other_sum += sums[b * c_channels + c];
+            }
+        }
+        let diff = parent_c - other_sum;
+        if check_channel_cancellation_f64(parent_c, other_sum, diff) {
+            return SubtractionStatus::NeedsRecompute;
+        }
+        sums[mfb_off + c] = diff;
+    }
+    SubtractionStatus::Exact
+}
+
+fn merge_channel_histograms_in_place_scalar(
+    dst_sums: &mut [f64],
+    dst_counts: &mut [u32],
+    src_sums: &[f64],
+    src_counts: &[u32],
+    nb: usize,
+    c_channels: usize,
+) -> Result<()> {
+    const CTX: &str = "merge_channel_histograms_in_place";
+    for b in 0..nb {
+        if dst_counts[b].checked_add(src_counts[b]).is_none() {
+            return Err(count_overflow_error(CTX, b, dst_counts[b], src_counts[b]));
+        }
+    }
+    for b in 0..nb {
+        dst_counts[b] += src_counts[b];
+    }
+    let total = nb * c_channels;
+    for i in 0..total {
+        dst_sums[i] += src_sums[i];
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn subtract_channel_histograms_scalar(
+    parent_sums: &[f64],
+    parent_counts: &[u32],
+    built_sums: &[f64],
+    built_counts: &[u32],
+    nb: usize,
+    c_channels: usize,
+    out_sums: &mut [f64],
+    out_counts: &mut [u32],
+) -> SubtractionStatus {
+    for b in 0..nb {
+        let Some(dc) = parent_counts[b].checked_sub(built_counts[b]) else {
+            return SubtractionStatus::NeedsRecompute;
+        };
+        out_counts[b] = dc;
+        let off = b * c_channels;
+        if dc == 0 {
+            out_sums[off..off + c_channels].fill(0.0);
+        } else {
+            for c in 0..c_channels {
+                let p = parent_sums[off + c];
+                let s = built_sums[off + c];
+                let d = p - s;
+                if check_channel_cancellation_f64(p, s, d) {
+                    return SubtractionStatus::NeedsRecompute;
+                }
+                out_sums[off + c] = d;
+            }
+        }
+    }
+    SubtractionStatus::Exact
+}
+
+fn subtract_channel_histograms_in_place_scalar(
+    parent_in_out_sums: &mut [f64],
+    parent_in_out_counts: &mut [u32],
+    built_sums: &[f64],
+    built_counts: &[u32],
+    nb: usize,
+    c_channels: usize,
+) -> SubtractionStatus {
+    for b in 0..nb {
+        let Some(dc) = parent_in_out_counts[b].checked_sub(built_counts[b]) else {
+            return SubtractionStatus::NeedsRecompute;
+        };
+        parent_in_out_counts[b] = dc;
+        let off = b * c_channels;
+        if dc == 0 {
+            parent_in_out_sums[off..off + c_channels].fill(0.0);
+        } else {
+            for c in 0..c_channels {
+                let p = parent_in_out_sums[off + c];
+                let s = built_sums[off + c];
+                let d = p - s;
+                if check_channel_cancellation_f64(p, s, d) {
+                    return SubtractionStatus::NeedsRecompute;
+                }
+                parent_in_out_sums[off + c] = d;
+            }
+        }
+    }
+    SubtractionStatus::Exact
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_channel_column_histogram_contiguous_scalar<S: ChannelSample>(
+    col: &FeatureColumn,
+    meta: &FeatureColumnMeta,
+    row_range: Range<usize>,
+    ordered_channels: &[S],
+    c_channels: usize,
+    node_sums: &[f64],
+    reconstruct_sparse_mfb: bool,
+    out_sums: &mut [f64],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    const CTX: &str = "build_channel_column_histogram_contiguous";
+    let nb = usize::from(meta.num_bins);
+    out_sums[..nb * c_channels].fill(0.0);
+    out_counts[..nb].fill(0);
+    let len = row_range.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let start = row_range.start;
+    let end = row_range.end;
+
+    match col {
+        FeatureColumn::Trivial { .. } => {
+            out_counts[0] = len as u32;
+            if reconstruct_sparse_mfb {
+                out_sums[..c_channels].copy_from_slice(&node_sums[..c_channels]);
+            } else {
+                for pos in 0..len {
+                    accum_channel_row_scalar(
+                        out_sums,
+                        0,
+                        ordered_channels,
+                        pos * c_channels,
+                        c_channels,
+                    );
+                }
+            }
+        }
+        FeatureColumn::DenseU4 { packed_bins, .. } => {
+            for pos in 0..len {
+                let b = usize::from(unpack_u4_nibble(packed_bins, start + pos));
+                if b >= nb {
+                    return Err(invalid_bin_error(CTX, pos, b as u16, meta.num_bins));
+                }
+                out_counts[b] += 1;
+                accum_channel_row_scalar(
+                    out_sums,
+                    b * c_channels,
+                    ordered_channels,
+                    pos * c_channels,
+                    c_channels,
+                );
+            }
+        }
+        FeatureColumn::DenseU8 { bins } => {
+            for (pos, &b_u8) in bins[start..end].iter().enumerate() {
+                let b = usize::from(b_u8);
+                if b >= nb {
+                    return Err(invalid_bin_error(CTX, pos, u16::from(b_u8), meta.num_bins));
+                }
+                out_counts[b] += 1;
+                accum_channel_row_scalar(
+                    out_sums,
+                    b * c_channels,
+                    ordered_channels,
+                    pos * c_channels,
+                    c_channels,
+                );
+            }
+        }
+        FeatureColumn::DenseU16 { bins } => {
+            for (pos, &b_u16) in bins[start..end].iter().enumerate() {
+                let b = usize::from(b_u16);
+                if b >= nb {
+                    return Err(invalid_bin_error(CTX, pos, b_u16, meta.num_bins));
+                }
+                out_counts[b] += 1;
+                accum_channel_row_scalar(
+                    out_sums,
+                    b * c_channels,
+                    ordered_channels,
+                    pos * c_channels,
+                    c_channels,
+                );
+            }
+        }
+        FeatureColumn::SparseU8 {
+            row_indices,
+            bins,
+            most_freq_bin,
+            ..
+        } => {
+            let mfb = usize::from(*most_freq_bin);
+            if mfb >= nb {
+                return Err(invalid_bin_error(
+                    CTX,
+                    0,
+                    u16::from(*most_freq_bin),
+                    meta.num_bins,
+                ));
+            }
+            let sp_start = row_indices.partition_point(|&r| (r as usize) < start);
+            let mut sp = sp_start;
+            while sp < row_indices.len() {
+                let r = row_indices[sp] as usize;
+                if r >= end {
+                    break;
+                }
+                let b = usize::from(bins[sp]);
+                if b >= nb {
+                    return Err(invalid_bin_error(CTX, r - start, b as u16, meta.num_bins));
+                }
+                let pos = r - start;
+                out_counts[b] += 1;
+                accum_channel_row_scalar(
+                    out_sums,
+                    b * c_channels,
+                    ordered_channels,
+                    pos * c_channels,
+                    c_channels,
+                );
+                sp += 1;
+            }
+            if reconstruct_sparse_mfb
+                && reconstruct_channel_most_freq_bin_scalar(
+                    out_sums, out_counts, nb, mfb, c_channels, node_sums, len as u32,
+                ) == SubtractionStatus::NeedsRecompute
+            {
+                let mfb_off = mfb * c_channels;
+                out_sums[mfb_off..mfb_off + c_channels].fill(0.0);
+                out_counts[mfb] = 0;
+                let mut sp2 = sp_start;
+                for pos in 0..len {
+                    let r = start + pos;
+                    while sp2 < row_indices.len() && (row_indices[sp2] as usize) < r {
+                        sp2 += 1;
+                    }
+                    if sp2 < row_indices.len() && (row_indices[sp2] as usize) == r {
+                        sp2 += 1;
+                    } else {
+                        out_counts[mfb] += 1;
+                        accum_channel_row_scalar(
+                            out_sums,
+                            mfb_off,
+                            ordered_channels,
+                            pos * c_channels,
+                            c_channels,
+                        );
+                    }
+                }
+            }
+        }
+        FeatureColumn::SparseU16 {
+            row_indices,
+            bins,
+            most_freq_bin,
+            ..
+        } => {
+            let mfb = usize::from(*most_freq_bin);
+            if mfb >= nb {
+                return Err(invalid_bin_error(CTX, 0, *most_freq_bin, meta.num_bins));
+            }
+            let sp_start = row_indices.partition_point(|&r| (r as usize) < start);
+            let mut sp = sp_start;
+            while sp < row_indices.len() {
+                let r = row_indices[sp] as usize;
+                if r >= end {
+                    break;
+                }
+                let b = usize::from(bins[sp]);
+                if b >= nb {
+                    return Err(invalid_bin_error(CTX, r - start, b as u16, meta.num_bins));
+                }
+                let pos = r - start;
+                out_counts[b] += 1;
+                accum_channel_row_scalar(
+                    out_sums,
+                    b * c_channels,
+                    ordered_channels,
+                    pos * c_channels,
+                    c_channels,
+                );
+                sp += 1;
+            }
+            if reconstruct_sparse_mfb
+                && reconstruct_channel_most_freq_bin_scalar(
+                    out_sums, out_counts, nb, mfb, c_channels, node_sums, len as u32,
+                ) == SubtractionStatus::NeedsRecompute
+            {
+                let mfb_off = mfb * c_channels;
+                out_sums[mfb_off..mfb_off + c_channels].fill(0.0);
+                out_counts[mfb] = 0;
+                let mut sp2 = sp_start;
+                for pos in 0..len {
+                    let r = start + pos;
+                    while sp2 < row_indices.len() && (row_indices[sp2] as usize) < r {
+                        sp2 += 1;
+                    }
+                    if sp2 < row_indices.len() && (row_indices[sp2] as usize) == r {
+                        sp2 += 1;
+                    } else {
+                        out_counts[mfb] += 1;
+                        accum_channel_row_scalar(
+                            out_sums,
+                            mfb_off,
+                            ordered_channels,
+                            pos * c_channels,
+                            c_channels,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_channel_column_histogram_indexed_scalar<S: ChannelSample>(
+    col: &FeatureColumn,
+    meta: &FeatureColumnMeta,
+    indices: &[u32],
+    indices_sorted: bool,
+    ordered_channels: &[S],
+    c_channels: usize,
+    node_sums: &[f64],
+    reconstruct_sparse_mfb: bool,
+    out_sums: &mut [f64],
+    out_counts: &mut [u32],
+) -> Result<()> {
+    const CTX: &str = "build_channel_column_histogram_indexed";
+    let nb = usize::from(meta.num_bins);
+    out_sums[..nb * c_channels].fill(0.0);
+    out_counts[..nb].fill(0);
+    let len = indices.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let num_rows = col.num_rows();
+
+    match col {
+        FeatureColumn::Trivial { .. } => {
+            for &r_u32 in indices {
+                if (r_u32 as usize) >= num_rows {
+                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                }
+            }
+            out_counts[0] = len as u32;
+            if reconstruct_sparse_mfb {
+                out_sums[..c_channels].copy_from_slice(&node_sums[..c_channels]);
+            } else {
+                for pos in 0..len {
+                    accum_channel_row_scalar(
+                        out_sums,
+                        0,
+                        ordered_channels,
+                        pos * c_channels,
+                        c_channels,
+                    );
+                }
+            }
+        }
+        FeatureColumn::DenseU4 { packed_bins, .. } => {
+            for (pos, &r_u32) in indices.iter().enumerate() {
+                let r = r_u32 as usize;
+                if r >= num_rows {
+                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                }
+                let b = usize::from(unpack_u4_nibble(packed_bins, r));
+                if b >= nb {
+                    return Err(invalid_bin_error(CTX, pos, b as u16, meta.num_bins));
+                }
+                out_counts[b] += 1;
+                accum_channel_row_scalar(
+                    out_sums,
+                    b * c_channels,
+                    ordered_channels,
+                    pos * c_channels,
+                    c_channels,
+                );
+            }
+        }
+        FeatureColumn::DenseU8 { bins } => {
+            for (pos, &r_u32) in indices.iter().enumerate() {
+                let r = r_u32 as usize;
+                if r >= num_rows {
+                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                }
+                let b = usize::from(bins[r]);
+                if b >= nb {
+                    return Err(invalid_bin_error(CTX, pos, b as u16, meta.num_bins));
+                }
+                out_counts[b] += 1;
+                accum_channel_row_scalar(
+                    out_sums,
+                    b * c_channels,
+                    ordered_channels,
+                    pos * c_channels,
+                    c_channels,
+                );
+            }
+        }
+        FeatureColumn::DenseU16 { bins } => {
+            for (pos, &r_u32) in indices.iter().enumerate() {
+                let r = r_u32 as usize;
+                if r >= num_rows {
+                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                }
+                let b = usize::from(bins[r]);
+                if b >= nb {
+                    return Err(invalid_bin_error(CTX, pos, b as u16, meta.num_bins));
+                }
+                out_counts[b] += 1;
+                accum_channel_row_scalar(
+                    out_sums,
+                    b * c_channels,
+                    ordered_channels,
+                    pos * c_channels,
+                    c_channels,
+                );
+            }
+        }
+        FeatureColumn::SparseU8 {
+            row_indices,
+            bins,
+            most_freq_bin,
+            ..
+        } => {
+            let mfb = usize::from(*most_freq_bin);
+            if mfb >= nb {
+                return Err(invalid_bin_error(
+                    CTX,
+                    0,
+                    u16::from(*most_freq_bin),
+                    meta.num_bins,
+                ));
+            }
+            if indices_sorted {
+                let first_r = indices[0] as usize;
+                let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                for (pos, &r_u32) in indices.iter().enumerate() {
+                    let r = r_u32 as usize;
+                    if r >= num_rows {
+                        return Err(oob_row_error(CTX, r_u32, num_rows));
+                    }
+                    if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                        let next = sp + 1;
+                        if next < row_indices.len() && (row_indices[next] as usize) < r {
+                            sp += row_indices[sp..].partition_point(|&sr| (sr as usize) < r);
+                        } else {
+                            sp = next;
+                        }
+                    }
+                    if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                        let val = usize::from(bins[sp]);
+                        if val >= nb {
+                            return Err(invalid_bin_error(CTX, pos, val as u16, meta.num_bins));
+                        }
+                        out_counts[val] += 1;
+                        accum_channel_row_scalar(
+                            out_sums,
+                            val * c_channels,
+                            ordered_channels,
+                            pos * c_channels,
+                            c_channels,
+                        );
+                    }
+                }
+            } else {
+                for (pos, &r_u32) in indices.iter().enumerate() {
+                    if (r_u32 as usize) >= num_rows {
+                        return Err(oob_row_error(CTX, r_u32, num_rows));
+                    }
+                    if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                        let val = usize::from(bins[sp]);
+                        if val >= nb {
+                            return Err(invalid_bin_error(CTX, pos, val as u16, meta.num_bins));
+                        }
+                        out_counts[val] += 1;
+                        accum_channel_row_scalar(
+                            out_sums,
+                            val * c_channels,
+                            ordered_channels,
+                            pos * c_channels,
+                            c_channels,
+                        );
+                    }
+                }
+            }
+            if reconstruct_sparse_mfb
+                && reconstruct_channel_most_freq_bin_scalar(
+                    out_sums, out_counts, nb, mfb, c_channels, node_sums, len as u32,
+                ) == SubtractionStatus::NeedsRecompute
+            {
+                let mfb_off = mfb * c_channels;
+                out_sums[mfb_off..mfb_off + c_channels].fill(0.0);
+                out_counts[mfb] = 0;
+                if indices_sorted {
+                    let first_r = indices[0] as usize;
+                    let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                    for (pos, &r_u32) in indices.iter().enumerate() {
+                        let r = r_u32 as usize;
+                        if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                            let next = sp + 1;
+                            if next < row_indices.len() && (row_indices[next] as usize) < r {
+                                sp += row_indices[sp..].partition_point(|&sr| (sr as usize) < r);
+                            } else {
+                                sp = next;
+                            }
+                        }
+                        if !(sp < row_indices.len() && (row_indices[sp] as usize) == r) {
+                            out_counts[mfb] += 1;
+                            accum_channel_row_scalar(
+                                out_sums,
+                                mfb_off,
+                                ordered_channels,
+                                pos * c_channels,
+                                c_channels,
+                            );
+                        }
+                    }
+                } else {
+                    for (pos, &r_u32) in indices.iter().enumerate() {
+                        if row_indices.binary_search(&r_u32).is_err() {
+                            out_counts[mfb] += 1;
+                            accum_channel_row_scalar(
+                                out_sums,
+                                mfb_off,
+                                ordered_channels,
+                                pos * c_channels,
+                                c_channels,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        FeatureColumn::SparseU16 {
+            row_indices,
+            bins,
+            most_freq_bin,
+            ..
+        } => {
+            let mfb = usize::from(*most_freq_bin);
+            if mfb >= nb {
+                return Err(invalid_bin_error(CTX, 0, *most_freq_bin, meta.num_bins));
+            }
+            if indices_sorted {
+                let first_r = indices[0] as usize;
+                let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                for (pos, &r_u32) in indices.iter().enumerate() {
+                    let r = r_u32 as usize;
+                    if r >= num_rows {
+                        return Err(oob_row_error(CTX, r_u32, num_rows));
+                    }
+                    if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                        let next = sp + 1;
+                        if next < row_indices.len() && (row_indices[next] as usize) < r {
+                            sp += row_indices[sp..].partition_point(|&sr| (sr as usize) < r);
+                        } else {
+                            sp = next;
+                        }
+                    }
+                    if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                        let val = usize::from(bins[sp]);
+                        if val >= nb {
+                            return Err(invalid_bin_error(CTX, pos, val as u16, meta.num_bins));
+                        }
+                        out_counts[val] += 1;
+                        accum_channel_row_scalar(
+                            out_sums,
+                            val * c_channels,
+                            ordered_channels,
+                            pos * c_channels,
+                            c_channels,
+                        );
+                    }
+                }
+            } else {
+                for (pos, &r_u32) in indices.iter().enumerate() {
+                    if (r_u32 as usize) >= num_rows {
+                        return Err(oob_row_error(CTX, r_u32, num_rows));
+                    }
+                    if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                        let val = usize::from(bins[sp]);
+                        if val >= nb {
+                            return Err(invalid_bin_error(CTX, pos, val as u16, meta.num_bins));
+                        }
+                        out_counts[val] += 1;
+                        accum_channel_row_scalar(
+                            out_sums,
+                            val * c_channels,
+                            ordered_channels,
+                            pos * c_channels,
+                            c_channels,
+                        );
+                    }
+                }
+            }
+            if reconstruct_sparse_mfb
+                && reconstruct_channel_most_freq_bin_scalar(
+                    out_sums, out_counts, nb, mfb, c_channels, node_sums, len as u32,
+                ) == SubtractionStatus::NeedsRecompute
+            {
+                let mfb_off = mfb * c_channels;
+                out_sums[mfb_off..mfb_off + c_channels].fill(0.0);
+                out_counts[mfb] = 0;
+                if indices_sorted {
+                    let first_r = indices[0] as usize;
+                    let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                    for (pos, &r_u32) in indices.iter().enumerate() {
+                        let r = r_u32 as usize;
+                        if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                            let next = sp + 1;
+                            if next < row_indices.len() && (row_indices[next] as usize) < r {
+                                sp += row_indices[sp..].partition_point(|&sr| (sr as usize) < r);
+                            } else {
+                                sp = next;
+                            }
+                        }
+                        if !(sp < row_indices.len() && (row_indices[sp] as usize) == r) {
+                            out_counts[mfb] += 1;
+                            accum_channel_row_scalar(
+                                out_sums,
+                                mfb_off,
+                                ordered_channels,
+                                pos * c_channels,
+                                c_channels,
+                            );
+                        }
+                    }
+                } else {
+                    for (pos, &r_u32) in indices.iter().enumerate() {
+                        if row_indices.binary_search(&r_u32).is_err() {
+                            out_counts[mfb] += 1;
+                            accum_channel_row_scalar(
+                                out_sums,
+                                mfb_off,
+                                ordered_channels,
+                                pos * c_channels,
+                                c_channels,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accum_channel_bundle_raw_contiguous_scalar<S: ChannelSample>(
+    col: &BundledColumn,
+    row_range: Range<usize>,
+    ordered_channels: &[S],
+    c_channels: usize,
+    lut: &ChannelEffectiveLut<'_>,
+    slot_len: usize,
+    group_sums: &mut [f64],
+    group_counts: &mut [u32],
+    zero_output: bool,
+) -> Result<()> {
+    const CTX: &str = "accum_channel_bundle_raw_contiguous";
+    if zero_output {
+        group_sums[..slot_len * c_channels].fill(0.0);
+        group_counts[..slot_len].fill(0);
+    }
+    let len = row_range.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let start = row_range.start;
+    let end = row_range.end;
+
+    let mut scatter_bb = |bb: usize, pos: usize| -> Result<()> {
+        let rel_u32 = lut.resolve(CTX, bb)?;
+        if rel_u32 != INACTIVE_BUNDLE_BIN_SLOT {
+            let rel = rel_u32 as usize;
+            if rel >= slot_len {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("bundle lut slot {rel} out of bounds for slot_len={slot_len}"),
+                });
+            }
+            group_counts[rel] += 1;
+            accum_channel_row_scalar(
+                group_sums,
+                rel * c_channels,
+                ordered_channels,
+                pos * c_channels,
+                c_channels,
+            );
+        }
+        Ok(())
+    };
+
+    match col {
+        BundledColumn::DenseU8 { bins } => {
+            for (pos, &bb) in bins[start..end].iter().enumerate() {
+                scatter_bb(usize::from(bb), pos)?;
+            }
+        }
+        BundledColumn::DenseU16 { bins } => {
+            for (pos, &bb) in bins[start..end].iter().enumerate() {
+                scatter_bb(usize::from(bb), pos)?;
+            }
+        }
+        BundledColumn::SparseU8 {
+            row_indices, bins, ..
+        } => {
+            let mut sp = row_indices.partition_point(|&r| (r as usize) < start);
+            while sp < row_indices.len() {
+                let r = row_indices[sp] as usize;
+                if r >= end {
+                    break;
+                }
+                scatter_bb(usize::from(bins[sp]), r - start)?;
+                sp += 1;
+            }
+        }
+        BundledColumn::SparseU16 {
+            row_indices, bins, ..
+        } => {
+            let mut sp = row_indices.partition_point(|&r| (r as usize) < start);
+            while sp < row_indices.len() {
+                let r = row_indices[sp] as usize;
+                if r >= end {
+                    break;
+                }
+                scatter_bb(usize::from(bins[sp]), r - start)?;
+                sp += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accum_channel_bundle_raw_indexed_scalar<S: ChannelSample>(
+    col: &BundledColumn,
+    indices: &[u32],
+    indices_sorted: bool,
+    ordered_channels: &[S],
+    c_channels: usize,
+    lut: &ChannelEffectiveLut<'_>,
+    slot_len: usize,
+    group_sums: &mut [f64],
+    group_counts: &mut [u32],
+    zero_output: bool,
+) -> Result<()> {
+    const CTX: &str = "accum_channel_bundle_raw_indexed";
+    if zero_output {
+        group_sums[..slot_len * c_channels].fill(0.0);
+        group_counts[..slot_len].fill(0);
+    }
+    if indices.is_empty() {
+        return Ok(());
+    }
+    let num_rows = col.num_rows();
+
+    let mut scatter_bb = |bb: usize, pos: usize| -> Result<()> {
+        let rel_u32 = lut.resolve(CTX, bb)?;
+        if rel_u32 != INACTIVE_BUNDLE_BIN_SLOT {
+            let rel = rel_u32 as usize;
+            if rel >= slot_len {
+                return Err(ArborError::InvalidData {
+                    context: CTX,
+                    reason: format!("bundle lut slot {rel} out of bounds for slot_len={slot_len}"),
+                });
+            }
+            group_counts[rel] += 1;
+            accum_channel_row_scalar(
+                group_sums,
+                rel * c_channels,
+                ordered_channels,
+                pos * c_channels,
+                c_channels,
+            );
+        }
+        Ok(())
+    };
+
+    match col {
+        BundledColumn::DenseU8 { bins } => {
+            for (pos, &r_u32) in indices.iter().enumerate() {
+                let r = r_u32 as usize;
+                if r >= num_rows {
+                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                }
+                scatter_bb(usize::from(bins[r]), pos)?;
+            }
+        }
+        BundledColumn::DenseU16 { bins } => {
+            for (pos, &r_u32) in indices.iter().enumerate() {
+                let r = r_u32 as usize;
+                if r >= num_rows {
+                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                }
+                scatter_bb(usize::from(bins[r]), pos)?;
+            }
+        }
+        BundledColumn::SparseU8 {
+            row_indices, bins, ..
+        } => {
+            if indices_sorted {
+                let first_r = indices[0] as usize;
+                let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                for (pos, &r_u32) in indices.iter().enumerate() {
+                    let r = r_u32 as usize;
+                    if r >= num_rows {
+                        return Err(oob_row_error(CTX, r_u32, num_rows));
+                    }
+                    if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                        let next = sp + 1;
+                        if next < row_indices.len() && (row_indices[next] as usize) < r {
+                            sp += row_indices[sp..].partition_point(|&sr| (sr as usize) < r);
+                        } else {
+                            sp = next;
+                        }
+                    }
+                    if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                        scatter_bb(usize::from(bins[sp]), pos)?;
+                    }
+                }
+            } else {
+                for (pos, &r_u32) in indices.iter().enumerate() {
+                    if (r_u32 as usize) >= num_rows {
+                        return Err(oob_row_error(CTX, r_u32, num_rows));
+                    }
+                    if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                        scatter_bb(usize::from(bins[sp]), pos)?;
+                    }
+                }
+            }
+        }
+        BundledColumn::SparseU16 {
+            row_indices, bins, ..
+        } => {
+            if indices_sorted {
+                let first_r = indices[0] as usize;
+                let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                for (pos, &r_u32) in indices.iter().enumerate() {
+                    let r = r_u32 as usize;
+                    if r >= num_rows {
+                        return Err(oob_row_error(CTX, r_u32, num_rows));
+                    }
+                    if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                        let next = sp + 1;
+                        if next < row_indices.len() && (row_indices[next] as usize) < r {
+                            sp += row_indices[sp..].partition_point(|&sr| (sr as usize) < r);
+                        } else {
+                            sp = next;
+                        }
+                    }
+                    if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                        scatter_bb(usize::from(bins[sp]), pos)?;
+                    }
+                }
+            } else {
+                for (pos, &r_u32) in indices.iter().enumerate() {
+                    if (r_u32 as usize) >= num_rows {
+                        return Err(oob_row_error(CTX, r_u32, num_rows));
+                    }
+                    if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                        scatter_bb(usize::from(bins[sp]), pos)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Targeted MFB-only exact recompute for one bundled sub-feature over contiguous `row_range`
+/// (preserving ascending-row `f64` addition order).
+#[allow(clippy::too_many_arguments)]
+fn recompute_bundle_sub_mfb_contiguous<S: ChannelSample>(
+    col: &BundledColumn,
+    sub: &EfbSubFeature,
+    row_range: Range<usize>,
+    ordered_channels: &[S],
+    c_channels: usize,
+    mfb_sums: &mut [f64],
+    mfb_count: &mut u32,
+) {
+    mfb_sums[..c_channels].fill(0.0);
+    *mfb_count = 0;
+    let start = row_range.start;
+    let end = row_range.end;
+    let len = end - start;
+    let lo_eb = sub.bin_offset;
+    let hi_eb = sub.bin_offset + sub.span();
+
+    match col {
+        BundledColumn::DenseU8 { bins } => {
+            for (pos, &eb_u8) in bins[start..end].iter().enumerate() {
+                let eb = u16::from(eb_u8);
+                if eb < lo_eb || eb >= hi_eb {
+                    *mfb_count += 1;
+                    accum_channel_row_scalar(
+                        mfb_sums,
+                        0,
+                        ordered_channels,
+                        pos * c_channels,
+                        c_channels,
+                    );
+                }
+            }
+        }
+        BundledColumn::DenseU16 { bins } => {
+            for (pos, &eb) in bins[start..end].iter().enumerate() {
+                if eb < lo_eb || eb >= hi_eb {
+                    *mfb_count += 1;
+                    accum_channel_row_scalar(
+                        mfb_sums,
+                        0,
+                        ordered_channels,
+                        pos * c_channels,
+                        c_channels,
+                    );
+                }
+            }
+        }
+        BundledColumn::SparseU8 {
+            row_indices, bins, ..
+        } => {
+            let mut sp = row_indices.partition_point(|&r| (r as usize) < start);
+            for pos in 0..len {
+                let r = start + pos;
+                while sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                    sp += 1;
+                }
+                let eb = if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                    let v = u16::from(bins[sp]);
+                    sp += 1;
+                    v
+                } else {
+                    0
+                };
+                if eb < lo_eb || eb >= hi_eb {
+                    *mfb_count += 1;
+                    accum_channel_row_scalar(
+                        mfb_sums,
+                        0,
+                        ordered_channels,
+                        pos * c_channels,
+                        c_channels,
+                    );
+                }
+            }
+        }
+        BundledColumn::SparseU16 {
+            row_indices, bins, ..
+        } => {
+            let mut sp = row_indices.partition_point(|&r| (r as usize) < start);
+            for pos in 0..len {
+                let r = start + pos;
+                while sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                    sp += 1;
+                }
+                let eb = if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                    let v = bins[sp];
+                    sp += 1;
+                    v
+                } else {
+                    0
+                };
+                if eb < lo_eb || eb >= hi_eb {
+                    *mfb_count += 1;
+                    accum_channel_row_scalar(
+                        mfb_sums,
+                        0,
+                        ordered_channels,
+                        pos * c_channels,
+                        c_channels,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Targeted MFB-only exact recompute for one bundled sub-feature over `indices`
+/// (duplicate-row safe, preserving ascending-position `f64` addition order).
+#[allow(clippy::too_many_arguments)]
+fn recompute_bundle_sub_mfb_indexed<S: ChannelSample>(
+    col: &BundledColumn,
+    sub: &EfbSubFeature,
+    indices: &[u32],
+    indices_sorted: bool,
+    ordered_channels: &[S],
+    c_channels: usize,
+    mfb_sums: &mut [f64],
+    mfb_count: &mut u32,
+) {
+    mfb_sums[..c_channels].fill(0.0);
+    *mfb_count = 0;
+    if indices.is_empty() {
+        return;
+    }
+    let lo_eb = sub.bin_offset;
+    let hi_eb = sub.bin_offset + sub.span();
+
+    match col {
+        BundledColumn::DenseU8 { bins } => {
+            for (pos, &r_u32) in indices.iter().enumerate() {
+                let eb = u16::from(bins[r_u32 as usize]);
+                if eb < lo_eb || eb >= hi_eb {
+                    *mfb_count += 1;
+                    accum_channel_row_scalar(
+                        mfb_sums,
+                        0,
+                        ordered_channels,
+                        pos * c_channels,
+                        c_channels,
+                    );
+                }
+            }
+        }
+        BundledColumn::DenseU16 { bins } => {
+            for (pos, &r_u32) in indices.iter().enumerate() {
+                let eb = bins[r_u32 as usize];
+                if eb < lo_eb || eb >= hi_eb {
+                    *mfb_count += 1;
+                    accum_channel_row_scalar(
+                        mfb_sums,
+                        0,
+                        ordered_channels,
+                        pos * c_channels,
+                        c_channels,
+                    );
+                }
+            }
+        }
+        BundledColumn::SparseU8 {
+            row_indices, bins, ..
+        } => {
+            if indices_sorted {
+                let first_r = indices[0] as usize;
+                let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                for (pos, &r_u32) in indices.iter().enumerate() {
+                    let r = r_u32 as usize;
+                    if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                        let next = sp + 1;
+                        if next < row_indices.len() && (row_indices[next] as usize) < r {
+                            sp += row_indices[sp..].partition_point(|&sr| (sr as usize) < r);
+                        } else {
+                            sp = next;
+                        }
+                    }
+                    let eb = if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                        u16::from(bins[sp])
+                    } else {
+                        0
+                    };
+                    if eb < lo_eb || eb >= hi_eb {
+                        *mfb_count += 1;
+                        accum_channel_row_scalar(
+                            mfb_sums,
+                            0,
+                            ordered_channels,
+                            pos * c_channels,
+                            c_channels,
+                        );
+                    }
+                }
+            } else {
+                for (pos, &r_u32) in indices.iter().enumerate() {
+                    let eb = match row_indices.binary_search(&r_u32) {
+                        Ok(sp) => u16::from(bins[sp]),
+                        Err(_) => 0,
+                    };
+                    if eb < lo_eb || eb >= hi_eb {
+                        *mfb_count += 1;
+                        accum_channel_row_scalar(
+                            mfb_sums,
+                            0,
+                            ordered_channels,
+                            pos * c_channels,
+                            c_channels,
+                        );
+                    }
+                }
+            }
+        }
+        BundledColumn::SparseU16 {
+            row_indices, bins, ..
+        } => {
+            if indices_sorted {
+                let first_r = indices[0] as usize;
+                let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                for (pos, &r_u32) in indices.iter().enumerate() {
+                    let r = r_u32 as usize;
+                    if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                        let next = sp + 1;
+                        if next < row_indices.len() && (row_indices[next] as usize) < r {
+                            sp += row_indices[sp..].partition_point(|&sr| (sr as usize) < r);
+                        } else {
+                            sp = next;
+                        }
+                    }
+                    let eb = if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                        bins[sp]
+                    } else {
+                        0
+                    };
+                    if eb < lo_eb || eb >= hi_eb {
+                        *mfb_count += 1;
+                        accum_channel_row_scalar(
+                            mfb_sums,
+                            0,
+                            ordered_channels,
+                            pos * c_channels,
+                            c_channels,
+                        );
+                    }
+                }
+            } else {
+                for (pos, &r_u32) in indices.iter().enumerate() {
+                    let eb = match row_indices.binary_search(&r_u32) {
+                        Ok(sp) => bins[sp],
+                        Err(_) => 0,
+                    };
+                    if eb < lo_eb || eb >= hi_eb {
+                        *mfb_count += 1;
+                        accum_channel_row_scalar(
+                            mfb_sums,
+                            0,
+                            ordered_channels,
+                            pos * c_channels,
+                            c_channels,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Scalar Reference 27B Sufficient-Statistic Accumulators (0-ULP 8-Lane Oracle) ----
+
+fn accumulate_indexed_sums_f64_scalar(
+    rows: &[u32],
+    values: &[f64],
+    weights: Option<&[f64]>,
+) -> (f64, f64) {
+    let m = rows.len();
+    let main_end = m & !7;
+    if let Some(w) = weights {
+        let mut acc_w = [0.0_f64; 8];
+        let mut acc_wy = [0.0_f64; 8];
+        let mut base = 0usize;
+        while base < main_end {
+            for l in 0..8 {
+                let r = rows[base + l] as usize;
+                let wi = w[r];
+                let prod = wi * values[r];
+                acc_w[l] += wi;
+                acc_wy[l] += prod;
+            }
+            base += 8;
+        }
+        let mut sum_w = reduce_8_f64_scalar(acc_w);
+        let mut sum_wy = reduce_8_f64_scalar(acc_wy);
+        for &r_u32 in &rows[main_end..m] {
+            let r = r_u32 as usize;
+            let wi = w[r];
+            let prod = wi * values[r];
+            sum_w += wi;
+            sum_wy += prod;
+        }
+        (sum_w, sum_wy)
+    } else {
+        let mut acc_wy = [0.0_f64; 8];
+        let mut base = 0usize;
+        while base < main_end {
+            for l in 0..8 {
+                let r = rows[base + l] as usize;
+                acc_wy[l] += values[r];
+            }
+            base += 8;
+        }
+        let mut sum_wy = reduce_8_f64_scalar(acc_wy);
+        for &r_u32 in &rows[main_end..m] {
+            sum_wy += values[r_u32 as usize];
+        }
+        (f64::from(m as u32), sum_wy)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_split_stats_f64_scalar(
+    rows: &[u32],
+    values: &[f64],
+    weights: Option<&[f64]>,
+    column: PartitionColumn<'_>,
+    decision: SplitDecision<'_>,
+    lut: &[u64; 4],
+    part_backend: ResolvedPartitionBackend,
+) -> Result<SplitSufficientStatsF64> {
+    let m = rows.len();
+    let num_rows = column.num_rows();
+    let mut left_count = 0u32;
+    let mut left_wy = [0.0_f64; 8];
+    let mut right_wy = [0.0_f64; 8];
+    let mut left_w = [0.0_f64; 8];
+    let mut right_w = [0.0_f64; 8];
+    let mut tail_left_bits = [0u64; 8];
+    let mut tail_offset_in_block = 0usize;
+    let mut tail_rows: &[u32] = &[];
+
+    for chunk in rows.chunks(DECISION_BLOCK_ROWS) {
+        let (left_bits, block_left_u16) =
+            eval_block_dispatch(chunk, column, decision, lut, part_backend)
+                .map_err(|e| e.into_arbor_error(num_rows))?;
+        left_count += u32::from(block_left_u16);
+
+        let chunk_main = chunk.len() & !7;
+        let steps = chunk_main >> 3;
+        if let Some(w) = weights {
+            for step in 0..steps {
+                let left_mask = ((left_bits[step >> 3] >> ((step & 7) << 3)) & 0xFF) as u8;
+                let base = step << 3;
+                for l in 0..8 {
+                    let r = chunk[base + l] as usize;
+                    let wi = w[r];
+                    let prod = wi * values[r];
+                    if ((left_mask >> l) & 1) != 0 {
+                        left_w[l] += wi;
+                        left_wy[l] += prod;
+                    } else {
+                        right_w[l] += wi;
+                        right_wy[l] += prod;
+                    }
+                }
+            }
+        } else {
+            for step in 0..steps {
+                let left_mask = ((left_bits[step >> 3] >> ((step & 7) << 3)) & 0xFF) as u8;
+                let base = step << 3;
+                for l in 0..8 {
+                    let r = chunk[base + l] as usize;
+                    let v = values[r];
+                    if ((left_mask >> l) & 1) != 0 {
+                        left_wy[l] += v;
+                    } else {
+                        right_wy[l] += v;
+                    }
+                }
+            }
+        }
+        if chunk_main < chunk.len() {
+            tail_left_bits = left_bits;
+            tail_offset_in_block = chunk_main;
+            tail_rows = &chunk[chunk_main..];
+        }
+    }
+
+    let mut l_sum_wy = reduce_8_f64_scalar(left_wy);
+    let mut r_sum_wy = reduce_8_f64_scalar(right_wy);
+    let right_count = (m as u32) - left_count;
+
+    let (mut l_sum_w, mut r_sum_w) = if weights.is_some() {
+        (reduce_8_f64_scalar(left_w), reduce_8_f64_scalar(right_w))
+    } else {
+        (f64::from(left_count), f64::from(right_count))
+    };
+
+    if let Some(w) = weights {
+        for (i, &r_u32) in tail_rows.iter().enumerate() {
+            let bit_pos = tail_offset_in_block + i;
+            let go_left = ((tail_left_bits[bit_pos >> 6] >> (bit_pos & 63)) & 1) != 0;
+            let r = r_u32 as usize;
+            let wi = w[r];
+            let prod = wi * values[r];
+            if go_left {
+                l_sum_w += wi;
+                l_sum_wy += prod;
+            } else {
+                r_sum_w += wi;
+                r_sum_wy += prod;
+            }
+        }
+    } else {
+        for (i, &r_u32) in tail_rows.iter().enumerate() {
+            let bit_pos = tail_offset_in_block + i;
+            let go_left = ((tail_left_bits[bit_pos >> 6] >> (bit_pos & 63)) & 1) != 0;
+            let v = values[r_u32 as usize];
+            if go_left {
+                l_sum_wy += v;
+            } else {
+                r_sum_wy += v;
+            }
+        }
+    }
+
+    Ok(SplitSufficientStatsF64 {
+        left_count,
+        left_sum_w: l_sum_w,
+        left_sum_wy: l_sum_wy,
+        right_count,
+        right_sum_w: r_sum_w,
+        right_sum_wy: r_sum_wy,
+    })
+}
+
+fn accumulate_leaf_stats_by_id_f64_scalar(
+    leaf_ids: &[u32],
+    values: &[f64],
+    weights: Option<&[f64]>,
+    num_leaves: usize,
+    out_counts: &mut [u32],
+    out_sum_w: &mut [f64],
+    out_sum_wy: &mut [f64],
+) {
+    out_counts[..num_leaves].fill(0);
+    out_sum_w[..num_leaves].fill(0.0);
+    out_sum_wy[..num_leaves].fill(0.0);
+    let m = leaf_ids.len();
+    if let Some(w) = weights {
+        for i in 0..m {
+            let lid = leaf_ids[i] as usize;
+            let wi = w[i];
+            out_counts[lid] += 1;
+            out_sum_w[lid] += wi;
+            out_sum_wy[lid] += wi * values[i];
+        }
+    } else {
+        for i in 0..m {
+            let lid = leaf_ids[i] as usize;
+            out_counts[lid] += 1;
+            out_sum_wy[lid] += values[i];
+        }
+        for l in 0..num_leaves {
+            out_sum_w[l] = f64::from(out_counts[l]);
+        }
+    }
+}
+
+// ============================================================================
+// x86_64 AVX2 Kernels for General C-Channel Histograms & 27B Sufficient Stats
+// ============================================================================
+
+#[cfg(target_arch = "x86_64")]
+mod channel_simd_avx2 {
+    use core::arch::x86_64::{
+        __m128d, __m128i, __m256d, __m256i, _CMP_LE_OQ, _CMP_LT_OQ, _mm_add_pd, _mm_add_sd,
+        _mm_castsi128_ps, _mm_cvtps_pd, _mm_cvtsd_f64, _mm_loadl_epi64, _mm_loadu_pd, _mm_loadu_ps,
+        _mm_loadu_si128, _mm_storeu_pd, _mm_unpackhi_pd, _mm256_add_epi32, _mm256_add_pd,
+        _mm256_and_pd, _mm256_and_si256, _mm256_andnot_pd, _mm256_castpd256_pd128,
+        _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_cmpeq_epi64, _mm256_cvtepi32_pd,
+        _mm256_cvtps_pd, _mm256_extractf128_pd, _mm256_i32gather_pd, _mm256_loadu_pd,
+        _mm256_loadu_si256, _mm256_max_pd, _mm256_movemask_pd, _mm256_mul_pd, _mm256_set_epi64x,
+        _mm256_set_pd, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd,
+        _mm256_storeu_si256, _mm256_sub_pd,
+    };
+    use core::ops::Range;
+
+    use super::{
+        CANCELLATION_RATIO_LIMIT, CHANNEL_HIST_L1D_TILE_F64, ChannelEffectiveLut,
+        LEAF_STATS_TILE_LEN, SplitSufficientStatsF64, channel_tile_width,
+        check_channel_cancellation_f64, count_overflow_error, invalid_bin_error, oob_row_error,
+        should_tile_channels, unpack_u4_nibble,
+    };
+    use crate::dataset::{
+        BundledColumn, FeatureColumn, FeatureColumnMeta, INACTIVE_BUNDLE_BIN_SLOT,
+    };
+    use crate::error::{ArborError, Result};
+    use crate::kernels::histogram::SubtractionStatus;
+    use crate::parallel::CacheLineAligned;
+    use crate::partition::{
+        DECISION_BLOCK_ROWS, PartitionColumn, ResolvedPartitionBackend, SplitDecision,
+        eval_block_dispatch,
+    };
+
+    // ---- Single-Op Strict-Provenance Load/Store Helpers ----
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    #[allow(unsafe_code)]
+    fn load_f64_2(slice: &[f64], off: usize) -> __m128d {
+        let sub = &slice[off..off + 2];
+        let ptr = sub.as_ptr();
+        // SAFETY: `sub` spans 2 live initialized `f64`s (16B provenance); `_mm_loadu_pd`
+        // requires no alignment beyond 1 byte.
+        unsafe { _mm_loadu_pd(ptr) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    #[allow(unsafe_code)]
+    fn store_f64_2(slice: &mut [f64], off: usize, v: __m128d) {
+        let sub = &mut slice[off..off + 2];
+        let ptr = sub.as_mut_ptr();
+        // SAFETY: `sub` spans 2 live writable `f64`s (16B provenance); `_mm_storeu_pd`
+        // requires no alignment beyond 1 byte.
+        unsafe { _mm_storeu_pd(ptr, v) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    #[allow(unsafe_code)]
+    fn load_f64_4(slice: &[f64], off: usize) -> __m256d {
+        let sub = &slice[off..off + 4];
+        let ptr = sub.as_ptr();
+        // SAFETY: `sub` spans 4 live initialized `f64`s (32B provenance); `_mm256_loadu_pd`
+        // requires no alignment beyond 1 byte.
+        unsafe { _mm256_loadu_pd(ptr) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    #[allow(unsafe_code)]
+    fn store_f64_4(slice: &mut [f64], off: usize, v: __m256d) {
+        let sub = &mut slice[off..off + 4];
+        let ptr = sub.as_mut_ptr();
+        // SAFETY: `sub` spans 4 live writable `f64`s (32B provenance); `_mm256_storeu_pd`
+        // requires no alignment beyond 1 byte.
+        unsafe { _mm256_storeu_pd(ptr, v) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    #[allow(unsafe_code)]
+    fn load_f32_2_widen(slice: &[f32], off: usize) -> __m128d {
+        let sub = &slice[off..off + 2];
+        let ptr = sub.as_ptr().cast::<__m128i>();
+        // SAFETY: `sub` spans 2 live initialized `f32`s (8B provenance); `_mm_loadl_epi64`
+        // reads strictly 8 bytes with no alignment requirement.
+        let raw = unsafe { _mm_loadl_epi64(ptr) };
+        _mm_cvtps_pd(_mm_castsi128_ps(raw))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    #[allow(unsafe_code)]
+    fn load_f32_4_widen(slice: &[f32], off: usize) -> __m256d {
+        let sub = &slice[off..off + 4];
+        let ptr = sub.as_ptr();
+        // SAFETY: `sub` spans 4 live initialized `f32`s (16B provenance); `_mm_loadu_ps`
+        // reads strictly 16 bytes with no alignment requirement.
+        let v = unsafe { _mm_loadu_ps(ptr) };
+        _mm256_cvtps_pd(v)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    #[allow(unsafe_code)]
+    fn load_u32_4(slice: &[u32], off: usize) -> __m128i {
+        let sub = &slice[off..off + 4];
+        let ptr = sub.as_ptr().cast::<__m128i>();
+        // SAFETY: `sub` spans 4 live initialized `u32`s (16B provenance); `_mm_loadu_si128`
+        // reads strictly 16 bytes with no alignment requirement.
+        unsafe { _mm_loadu_si128(ptr) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    #[allow(unsafe_code)]
+    fn load_u32_8(slice: &[u32], off: usize) -> __m256i {
+        let sub = &slice[off..off + 8];
+        let ptr = sub.as_ptr().cast::<__m256i>();
+        // SAFETY: `sub` spans 8 live initialized `u32`s (32B provenance); `_mm256_loadu_si256`
+        // reads strictly 32 bytes with no alignment requirement.
+        unsafe { _mm256_loadu_si256(ptr) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    #[allow(unsafe_code)]
+    fn store_u32_8(slice: &mut [u32], off: usize, v: __m256i) {
+        let sub = &mut slice[off..off + 8];
+        let ptr = sub.as_mut_ptr().cast::<__m256i>();
+        // SAFETY: `sub` spans 8 live writable `u32`s (32B provenance); `_mm256_storeu_si256`
+        // writes strictly 32 bytes with no alignment requirement.
+        unsafe { _mm256_storeu_si256(ptr, v) };
+    }
+
+    /// Unmasked width-decomposed (`4 / 2 / 1`) `f64 += f64` row accumulation.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn accum_f64_row(
+        dst: &mut [f64],
+        dst_off: usize,
+        src: &[f64],
+        src_off: usize,
+        c_len: usize,
+    ) {
+        let mut c = 0usize;
+        while c + 4 <= c_len {
+            let h = load_f64_4(dst, dst_off + c);
+            let s = load_f64_4(src, src_off + c);
+            store_f64_4(dst, dst_off + c, _mm256_add_pd(h, s));
+            c += 4;
+        }
+        let rem = c_len - c;
+        if (rem & 2) != 0 {
+            let h = load_f64_2(dst, dst_off + c);
+            let s = load_f64_2(src, src_off + c);
+            store_f64_2(dst, dst_off + c, _mm_add_pd(h, s));
+            c += 2;
+        }
+        if (rem & 1) != 0 {
+            dst[dst_off + c] += src[src_off + c];
+        }
+    }
+
+    /// Unmasked width-decomposed (`4 / 2 / 1`) widening `f64 += f64::from(f32)` row accumulation.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn accum_f32_row(
+        dst: &mut [f64],
+        dst_off: usize,
+        src: &[f32],
+        src_off: usize,
+        c_len: usize,
+    ) {
+        let mut c = 0usize;
+        while c + 4 <= c_len {
+            let h = load_f64_4(dst, dst_off + c);
+            let s = load_f32_4_widen(src, src_off + c);
+            store_f64_4(dst, dst_off + c, _mm256_add_pd(h, s));
+            c += 4;
+        }
+        let rem = c_len - c;
+        if (rem & 2) != 0 {
+            let h = load_f64_2(dst, dst_off + c);
+            let s = load_f32_2_widen(src, src_off + c);
+            store_f64_2(dst, dst_off + c, _mm_add_pd(h, s));
+            c += 2;
+        }
+        if (rem & 1) != 0 {
+            dst[dst_off + c] += f64::from(src[src_off + c]);
+        }
+    }
+
+    /// Returns `true` iff any of the 4 lanes triggers `check_channel_cancellation_f64`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn check_cancel_4(p: __m256d, s: __m256d, d: __m256d) -> bool {
+        let sign_mask = _mm256_set1_pd(-0.0_f64);
+        let pos_inf = _mm256_set1_pd(f64::INFINITY);
+        let ratio = _mm256_set1_pd(CANCELLATION_RATIO_LIMIT);
+        let abs_p = _mm256_andnot_pd(sign_mask, p);
+        let abs_s = _mm256_andnot_pd(sign_mask, s);
+        let abs_d = _mm256_andnot_pd(sign_mask, d);
+        let fin_ok = _mm256_cmp_pd::<_CMP_LT_OQ>(abs_d, pos_inf);
+        let max_mag = _mm256_max_pd(abs_p, abs_s);
+        let ratio_ok = _mm256_cmp_pd::<_CMP_LE_OQ>(max_mag, _mm256_mul_pd(ratio, abs_d));
+        let ok = _mm256_and_pd(fin_ok, ratio_ok);
+        _mm256_movemask_pd(ok) != 0x0F
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn sum_contiguous_f32(
+        ordered: &[f32],
+        len: usize,
+        c_channels: usize,
+        block_size: usize,
+        out_sums: &mut [f64],
+    ) {
+        out_sums[..c_channels].fill(0.0);
+        if len == 0 {
+            return;
+        }
+        let bs = block_size.max(1);
+        let num_blocks = len.div_ceil(bs);
+        let mut local = CacheLineAligned::new([0.0_f64; 32]);
+        for b in 0..num_blocks {
+            let s = b * bs;
+            let e = (s + bs).min(len);
+            let mut c_base = 0usize;
+            while c_base < c_channels {
+                let chunk_c = (c_channels - c_base).min(32);
+                local.value[..chunk_c].fill(0.0);
+                for pos in s..e {
+                    accum_f32_row(
+                        &mut local.value,
+                        0,
+                        ordered,
+                        pos * c_channels + c_base,
+                        chunk_c,
+                    );
+                }
+                accum_f64_row(out_sums, c_base, &local.value, 0, chunk_c);
+                c_base += chunk_c;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn sum_contiguous_f64(
+        ordered: &[f64],
+        len: usize,
+        c_channels: usize,
+        block_size: usize,
+        out_sums: &mut [f64],
+    ) {
+        out_sums[..c_channels].fill(0.0);
+        if len == 0 {
+            return;
+        }
+        let bs = block_size.max(1);
+        let num_blocks = len.div_ceil(bs);
+        let mut local = CacheLineAligned::new([0.0_f64; 32]);
+        for b in 0..num_blocks {
+            let s = b * bs;
+            let e = (s + bs).min(len);
+            let mut c_base = 0usize;
+            while c_base < c_channels {
+                let chunk_c = (c_channels - c_base).min(32);
+                local.value[..chunk_c].fill(0.0);
+                for pos in s..e {
+                    accum_f64_row(
+                        &mut local.value,
+                        0,
+                        ordered,
+                        pos * c_channels + c_base,
+                        chunk_c,
+                    );
+                }
+                accum_f64_row(out_sums, c_base, &local.value, 0, chunk_c);
+                c_base += chunk_c;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn sum_indexed_f32(
+        row_channels: &[f32],
+        indices: &[u32],
+        c_channels: usize,
+        block_size: usize,
+        out_sums: &mut [f64],
+    ) {
+        let len = indices.len();
+        out_sums[..c_channels].fill(0.0);
+        if len == 0 {
+            return;
+        }
+        let bs = block_size.max(1);
+        let num_blocks = len.div_ceil(bs);
+        let mut local = CacheLineAligned::new([0.0_f64; 32]);
+        for b in 0..num_blocks {
+            let s = b * bs;
+            let e = (s + bs).min(len);
+            let mut c_base = 0usize;
+            while c_base < c_channels {
+                let chunk_c = (c_channels - c_base).min(32);
+                local.value[..chunk_c].fill(0.0);
+                for &r_u32 in &indices[s..e] {
+                    accum_f32_row(
+                        &mut local.value,
+                        0,
+                        row_channels,
+                        (r_u32 as usize) * c_channels + c_base,
+                        chunk_c,
+                    );
+                }
+                accum_f64_row(out_sums, c_base, &local.value, 0, chunk_c);
+                c_base += chunk_c;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn sum_indexed_f64(
+        row_channels: &[f64],
+        indices: &[u32],
+        c_channels: usize,
+        block_size: usize,
+        out_sums: &mut [f64],
+    ) {
+        let len = indices.len();
+        out_sums[..c_channels].fill(0.0);
+        if len == 0 {
+            return;
+        }
+        let bs = block_size.max(1);
+        let num_blocks = len.div_ceil(bs);
+        let mut local = CacheLineAligned::new([0.0_f64; 32]);
+        for b in 0..num_blocks {
+            let s = b * bs;
+            let e = (s + bs).min(len);
+            let mut c_base = 0usize;
+            while c_base < c_channels {
+                let chunk_c = (c_channels - c_base).min(32);
+                local.value[..chunk_c].fill(0.0);
+                for &r_u32 in &indices[s..e] {
+                    accum_f64_row(
+                        &mut local.value,
+                        0,
+                        row_channels,
+                        (r_u32 as usize) * c_channels + c_base,
+                        chunk_c,
+                    );
+                }
+                accum_f64_row(out_sums, c_base, &local.value, 0, chunk_c);
+                c_base += chunk_c;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn reconstruct_mfb(
+        sums: &mut [f64],
+        counts: &mut [u32],
+        nb: usize,
+        mfb: usize,
+        c_channels: usize,
+        node_sums: &[f64],
+        node_count: u32,
+    ) -> SubtractionStatus {
+        let mut other_cnt = 0u64;
+        for (b, &cnt) in counts.iter().enumerate().take(nb) {
+            if b != mfb {
+                other_cnt += u64::from(cnt);
+            }
+        }
+        if other_cnt > u64::from(node_count) {
+            return SubtractionStatus::NeedsRecompute;
+        }
+        let mfb_cnt = node_count - (other_cnt as u32);
+        counts[mfb] = mfb_cnt;
+        let mfb_off = mfb * c_channels;
+        if mfb_cnt == 0 {
+            sums[mfb_off..mfb_off + c_channels].fill(0.0);
+            return SubtractionStatus::Exact;
+        }
+        if other_cnt == 0 {
+            for c in 0..c_channels {
+                let v = node_sums[c];
+                if !v.is_finite() {
+                    return SubtractionStatus::NeedsRecompute;
+                }
+                sums[mfb_off + c] = v;
+            }
+            return SubtractionStatus::Exact;
+        }
+
+        let mut c = 0usize;
+        while c + 4 <= c_channels {
+            let mut acc = _mm256_setzero_pd();
+            for (b, &cnt) in counts.iter().enumerate().take(nb) {
+                if b != mfb && cnt > 0 {
+                    acc = _mm256_add_pd(acc, load_f64_4(sums, b * c_channels + c));
+                }
+            }
+            let p = load_f64_4(node_sums, c);
+            let d = _mm256_sub_pd(p, acc);
+            if check_cancel_4(p, acc, d) {
+                return SubtractionStatus::NeedsRecompute;
+            }
+            store_f64_4(sums, mfb_off + c, d);
+            c += 4;
+        }
+        while c < c_channels {
+            let mut acc = 0.0_f64;
+            for (b, &cnt) in counts.iter().enumerate().take(nb) {
+                if b != mfb && cnt > 0 {
+                    acc += sums[b * c_channels + c];
+                }
+            }
+            let p = node_sums[c];
+            let d = p - acc;
+            if check_channel_cancellation_f64(p, acc, d) {
+                return SubtractionStatus::NeedsRecompute;
+            }
+            sums[mfb_off + c] = d;
+            c += 1;
+        }
+        SubtractionStatus::Exact
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn merge_in_place(
+        dst_sums: &mut [f64],
+        dst_counts: &mut [u32],
+        src_sums: &[f64],
+        src_counts: &[u32],
+        nb: usize,
+        c_channels: usize,
+    ) -> Result<()> {
+        const CTX: &str = "merge_channel_histograms_in_place";
+        for b in 0..nb {
+            if dst_counts[b].checked_add(src_counts[b]).is_none() {
+                return Err(count_overflow_error(CTX, b, dst_counts[b], src_counts[b]));
+            }
+        }
+        let mut b = 0usize;
+        while b + 8 <= nb {
+            let vd = load_u32_8(dst_counts, b);
+            let vs = load_u32_8(src_counts, b);
+            store_u32_8(dst_counts, b, _mm256_add_epi32(vd, vs));
+            b += 8;
+        }
+        while b < nb {
+            dst_counts[b] += src_counts[b];
+            b += 1;
+        }
+        let total = nb * c_channels;
+        accum_f64_row(dst_sums, 0, src_sums, 0, total);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn subtract_out_of_place(
+        parent_sums: &[f64],
+        parent_counts: &[u32],
+        built_sums: &[f64],
+        built_counts: &[u32],
+        nb: usize,
+        c_channels: usize,
+        out_sums: &mut [f64],
+        out_counts: &mut [u32],
+    ) -> SubtractionStatus {
+        for b in 0..nb {
+            let Some(dc) = parent_counts[b].checked_sub(built_counts[b]) else {
+                return SubtractionStatus::NeedsRecompute;
+            };
+            out_counts[b] = dc;
+            let off = b * c_channels;
+            if dc == 0 {
+                out_sums[off..off + c_channels].fill(0.0);
+                continue;
+            }
+            let mut c = 0usize;
+            while c + 4 <= c_channels {
+                let p = load_f64_4(parent_sums, off + c);
+                let s = load_f64_4(built_sums, off + c);
+                let d = _mm256_sub_pd(p, s);
+                if check_cancel_4(p, s, d) {
+                    return SubtractionStatus::NeedsRecompute;
+                }
+                store_f64_4(out_sums, off + c, d);
+                c += 4;
+            }
+            while c < c_channels {
+                let p = parent_sums[off + c];
+                let s = built_sums[off + c];
+                let d = p - s;
+                if check_channel_cancellation_f64(p, s, d) {
+                    return SubtractionStatus::NeedsRecompute;
+                }
+                out_sums[off + c] = d;
+                c += 1;
+            }
+        }
+        SubtractionStatus::Exact
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn subtract_in_place(
+        parent_in_out_sums: &mut [f64],
+        parent_in_out_counts: &mut [u32],
+        built_sums: &[f64],
+        built_counts: &[u32],
+        nb: usize,
+        c_channels: usize,
+    ) -> SubtractionStatus {
+        for b in 0..nb {
+            let Some(dc) = parent_in_out_counts[b].checked_sub(built_counts[b]) else {
+                return SubtractionStatus::NeedsRecompute;
+            };
+            parent_in_out_counts[b] = dc;
+            let off = b * c_channels;
+            if dc == 0 {
+                parent_in_out_sums[off..off + c_channels].fill(0.0);
+                continue;
+            }
+            let mut c = 0usize;
+            while c + 4 <= c_channels {
+                let p = load_f64_4(parent_in_out_sums, off + c);
+                let s = load_f64_4(built_sums, off + c);
+                let d = _mm256_sub_pd(p, s);
+                if check_cancel_4(p, s, d) {
+                    return SubtractionStatus::NeedsRecompute;
+                }
+                store_f64_4(parent_in_out_sums, off + c, d);
+                c += 4;
+            }
+            while c < c_channels {
+                let p = parent_in_out_sums[off + c];
+                let s = built_sums[off + c];
+                let d = p - s;
+                if check_channel_cancellation_f64(p, s, d) {
+                    return SubtractionStatus::NeedsRecompute;
+                }
+                parent_in_out_sums[off + c] = d;
+                c += 1;
+            }
+        }
+        SubtractionStatus::Exact
+    }
+
+    // ---- Dense/Sparse Column Builders (with L1d Stack-Tiled Channel Blocking) ----
+
+    macro_rules! impl_build_col_avx2 {
+        ($contig_fn:ident, $indexed_fn:ident, $bundle_contig_fn:ident, $bundle_indexed_fn:ident, $ty:ty, $accum_fn:ident) => {
+            #[allow(clippy::too_many_arguments)]
+            #[target_feature(enable = "avx2")]
+            pub(super) fn $contig_fn(
+                col: &FeatureColumn,
+                meta: &FeatureColumnMeta,
+                row_range: Range<usize>,
+                ordered: &[$ty],
+                c_channels: usize,
+                node_sums: &[f64],
+                reconstruct_sparse_mfb: bool,
+                out_sums: &mut [f64],
+                out_counts: &mut [u32],
+            ) -> Result<()> {
+                const CTX: &str = "build_channel_column_histogram_contiguous";
+                let nb = usize::from(meta.num_bins);
+                out_sums[..nb * c_channels].fill(0.0);
+                out_counts[..nb].fill(0);
+                let len = row_range.len();
+                if len == 0 {
+                    return Ok(());
+                }
+                let start = row_range.start;
+                let end = row_range.end;
+                let use_tile = should_tile_channels(nb, c_channels, len);
+
+                match col {
+                    FeatureColumn::Trivial { .. } => {
+                        out_counts[0] = len as u32;
+                        if reconstruct_sparse_mfb {
+                            out_sums[..c_channels].copy_from_slice(&node_sums[..c_channels]);
+                        } else {
+                            for pos in 0..len {
+                                $accum_fn(out_sums, 0, ordered, pos * c_channels, c_channels);
+                            }
+                        }
+                    }
+                    FeatureColumn::DenseU4 { packed_bins, .. } => {
+                        if use_tile {
+                            let c_tile = channel_tile_width(nb);
+                            let mut tile =
+                                CacheLineAligned::new([0.0_f64; CHANNEL_HIST_L1D_TILE_F64]);
+                            let mut c_base = 0usize;
+                            while c_base < c_channels {
+                                let c_chunk = (c_channels - c_base).min(c_tile);
+                                tile.value[..nb * c_chunk].fill(0.0);
+                                if c_base == 0 {
+                                    for pos in 0..len {
+                                        let b =
+                                            usize::from(unpack_u4_nibble(packed_bins, start + pos));
+                                        if b >= nb {
+                                            return Err(invalid_bin_error(
+                                                CTX,
+                                                pos,
+                                                b as u16,
+                                                meta.num_bins,
+                                            ));
+                                        }
+                                        out_counts[b] += 1;
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels,
+                                            c_chunk,
+                                        );
+                                    }
+                                } else {
+                                    for pos in 0..len {
+                                        let b =
+                                            usize::from(unpack_u4_nibble(packed_bins, start + pos));
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels + c_base,
+                                            c_chunk,
+                                        );
+                                    }
+                                }
+                                for b in 0..nb {
+                                    out_sums[b * c_channels + c_base
+                                        ..b * c_channels + c_base + c_chunk]
+                                        .copy_from_slice(
+                                            &tile.value[b * c_chunk..(b + 1) * c_chunk],
+                                        );
+                                }
+                                c_base += c_chunk;
+                            }
+                        } else {
+                            for pos in 0..len {
+                                let b = usize::from(unpack_u4_nibble(packed_bins, start + pos));
+                                if b >= nb {
+                                    return Err(invalid_bin_error(
+                                        CTX,
+                                        pos,
+                                        b as u16,
+                                        meta.num_bins,
+                                    ));
+                                }
+                                out_counts[b] += 1;
+                                $accum_fn(
+                                    out_sums,
+                                    b * c_channels,
+                                    ordered,
+                                    pos * c_channels,
+                                    c_channels,
+                                );
+                            }
+                        }
+                    }
+                    FeatureColumn::DenseU8 { bins } => {
+                        let slice = &bins[start..end];
+                        if use_tile {
+                            let c_tile = channel_tile_width(nb);
+                            let mut tile =
+                                CacheLineAligned::new([0.0_f64; CHANNEL_HIST_L1D_TILE_F64]);
+                            let mut c_base = 0usize;
+                            while c_base < c_channels {
+                                let c_chunk = (c_channels - c_base).min(c_tile);
+                                tile.value[..nb * c_chunk].fill(0.0);
+                                if c_base == 0 {
+                                    for (pos, &b_u8) in slice.iter().enumerate() {
+                                        let b = usize::from(b_u8);
+                                        if b >= nb {
+                                            return Err(invalid_bin_error(
+                                                CTX,
+                                                pos,
+                                                u16::from(b_u8),
+                                                meta.num_bins,
+                                            ));
+                                        }
+                                        out_counts[b] += 1;
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels,
+                                            c_chunk,
+                                        );
+                                    }
+                                } else {
+                                    for (pos, &b_u8) in slice.iter().enumerate() {
+                                        let b = usize::from(b_u8);
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels + c_base,
+                                            c_chunk,
+                                        );
+                                    }
+                                }
+                                for b in 0..nb {
+                                    out_sums[b * c_channels + c_base
+                                        ..b * c_channels + c_base + c_chunk]
+                                        .copy_from_slice(
+                                            &tile.value[b * c_chunk..(b + 1) * c_chunk],
+                                        );
+                                }
+                                c_base += c_chunk;
+                            }
+                        } else {
+                            for (pos, &b_u8) in slice.iter().enumerate() {
+                                let b = usize::from(b_u8);
+                                if b >= nb {
+                                    return Err(invalid_bin_error(
+                                        CTX,
+                                        pos,
+                                        u16::from(b_u8),
+                                        meta.num_bins,
+                                    ));
+                                }
+                                out_counts[b] += 1;
+                                $accum_fn(
+                                    out_sums,
+                                    b * c_channels,
+                                    ordered,
+                                    pos * c_channels,
+                                    c_channels,
+                                );
+                            }
+                        }
+                    }
+                    FeatureColumn::DenseU16 { bins } => {
+                        let slice = &bins[start..end];
+                        if use_tile {
+                            let c_tile = channel_tile_width(nb);
+                            let mut tile =
+                                CacheLineAligned::new([0.0_f64; CHANNEL_HIST_L1D_TILE_F64]);
+                            let mut c_base = 0usize;
+                            while c_base < c_channels {
+                                let c_chunk = (c_channels - c_base).min(c_tile);
+                                tile.value[..nb * c_chunk].fill(0.0);
+                                if c_base == 0 {
+                                    for (pos, &b_u16) in slice.iter().enumerate() {
+                                        let b = usize::from(b_u16);
+                                        if b >= nb {
+                                            return Err(invalid_bin_error(
+                                                CTX,
+                                                pos,
+                                                b_u16,
+                                                meta.num_bins,
+                                            ));
+                                        }
+                                        out_counts[b] += 1;
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels,
+                                            c_chunk,
+                                        );
+                                    }
+                                } else {
+                                    for (pos, &b_u16) in slice.iter().enumerate() {
+                                        let b = usize::from(b_u16);
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels + c_base,
+                                            c_chunk,
+                                        );
+                                    }
+                                }
+                                for b in 0..nb {
+                                    out_sums[b * c_channels + c_base
+                                        ..b * c_channels + c_base + c_chunk]
+                                        .copy_from_slice(
+                                            &tile.value[b * c_chunk..(b + 1) * c_chunk],
+                                        );
+                                }
+                                c_base += c_chunk;
+                            }
+                        } else {
+                            for (pos, &b_u16) in slice.iter().enumerate() {
+                                let b = usize::from(b_u16);
+                                if b >= nb {
+                                    return Err(invalid_bin_error(CTX, pos, b_u16, meta.num_bins));
+                                }
+                                out_counts[b] += 1;
+                                $accum_fn(
+                                    out_sums,
+                                    b * c_channels,
+                                    ordered,
+                                    pos * c_channels,
+                                    c_channels,
+                                );
+                            }
+                        }
+                    }
+                    FeatureColumn::SparseU8 {
+                        row_indices,
+                        bins,
+                        most_freq_bin,
+                        ..
+                    } => {
+                        let mfb = usize::from(*most_freq_bin);
+                        if mfb >= nb {
+                            return Err(invalid_bin_error(
+                                CTX,
+                                0,
+                                u16::from(*most_freq_bin),
+                                meta.num_bins,
+                            ));
+                        }
+                        let sp_start = row_indices.partition_point(|&r| (r as usize) < start);
+                        let mut sp = sp_start;
+                        while sp < row_indices.len() {
+                            let r = row_indices[sp] as usize;
+                            if r >= end {
+                                break;
+                            }
+                            let b = usize::from(bins[sp]);
+                            if b >= nb {
+                                return Err(invalid_bin_error(
+                                    CTX,
+                                    r - start,
+                                    b as u16,
+                                    meta.num_bins,
+                                ));
+                            }
+                            out_counts[b] += 1;
+                            $accum_fn(
+                                out_sums,
+                                b * c_channels,
+                                ordered,
+                                (r - start) * c_channels,
+                                c_channels,
+                            );
+                            sp += 1;
+                        }
+                        if reconstruct_sparse_mfb
+                            && reconstruct_mfb(
+                                out_sums, out_counts, nb, mfb, c_channels, node_sums, len as u32,
+                            ) == SubtractionStatus::NeedsRecompute
+                        {
+                            let mfb_off = mfb * c_channels;
+                            out_sums[mfb_off..mfb_off + c_channels].fill(0.0);
+                            out_counts[mfb] = 0;
+                            let mut sp2 = sp_start;
+                            for pos in 0..len {
+                                let r = start + pos;
+                                while sp2 < row_indices.len() && (row_indices[sp2] as usize) < r {
+                                    sp2 += 1;
+                                }
+                                if sp2 < row_indices.len() && (row_indices[sp2] as usize) == r {
+                                    sp2 += 1;
+                                } else {
+                                    out_counts[mfb] += 1;
+                                    $accum_fn(
+                                        out_sums,
+                                        mfb_off,
+                                        ordered,
+                                        pos * c_channels,
+                                        c_channels,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    FeatureColumn::SparseU16 {
+                        row_indices,
+                        bins,
+                        most_freq_bin,
+                        ..
+                    } => {
+                        let mfb = usize::from(*most_freq_bin);
+                        if mfb >= nb {
+                            return Err(invalid_bin_error(CTX, 0, *most_freq_bin, meta.num_bins));
+                        }
+                        let sp_start = row_indices.partition_point(|&r| (r as usize) < start);
+                        let mut sp = sp_start;
+                        while sp < row_indices.len() {
+                            let r = row_indices[sp] as usize;
+                            if r >= end {
+                                break;
+                            }
+                            let b = usize::from(bins[sp]);
+                            if b >= nb {
+                                return Err(invalid_bin_error(
+                                    CTX,
+                                    r - start,
+                                    b as u16,
+                                    meta.num_bins,
+                                ));
+                            }
+                            out_counts[b] += 1;
+                            $accum_fn(
+                                out_sums,
+                                b * c_channels,
+                                ordered,
+                                (r - start) * c_channels,
+                                c_channels,
+                            );
+                            sp += 1;
+                        }
+                        if reconstruct_sparse_mfb
+                            && reconstruct_mfb(
+                                out_sums, out_counts, nb, mfb, c_channels, node_sums, len as u32,
+                            ) == SubtractionStatus::NeedsRecompute
+                        {
+                            let mfb_off = mfb * c_channels;
+                            out_sums[mfb_off..mfb_off + c_channels].fill(0.0);
+                            out_counts[mfb] = 0;
+                            let mut sp2 = sp_start;
+                            for pos in 0..len {
+                                let r = start + pos;
+                                while sp2 < row_indices.len() && (row_indices[sp2] as usize) < r {
+                                    sp2 += 1;
+                                }
+                                if sp2 < row_indices.len() && (row_indices[sp2] as usize) == r {
+                                    sp2 += 1;
+                                } else {
+                                    out_counts[mfb] += 1;
+                                    $accum_fn(
+                                        out_sums,
+                                        mfb_off,
+                                        ordered,
+                                        pos * c_channels,
+                                        c_channels,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            #[target_feature(enable = "avx2")]
+            pub(super) fn $indexed_fn(
+                col: &FeatureColumn,
+                meta: &FeatureColumnMeta,
+                indices: &[u32],
+                indices_sorted: bool,
+                ordered: &[$ty],
+                c_channels: usize,
+                node_sums: &[f64],
+                reconstruct_sparse_mfb: bool,
+                out_sums: &mut [f64],
+                out_counts: &mut [u32],
+            ) -> Result<()> {
+                const CTX: &str = "build_channel_column_histogram_indexed";
+                let nb = usize::from(meta.num_bins);
+                out_sums[..nb * c_channels].fill(0.0);
+                out_counts[..nb].fill(0);
+                let len = indices.len();
+                if len == 0 {
+                    return Ok(());
+                }
+                let num_rows = col.num_rows();
+                let use_tile = should_tile_channels(nb, c_channels, len);
+
+                match col {
+                    FeatureColumn::Trivial { .. } => {
+                        for &r_u32 in indices {
+                            if (r_u32 as usize) >= num_rows {
+                                return Err(oob_row_error(CTX, r_u32, num_rows));
+                            }
+                        }
+                        out_counts[0] = len as u32;
+                        if reconstruct_sparse_mfb {
+                            out_sums[..c_channels].copy_from_slice(&node_sums[..c_channels]);
+                        } else {
+                            for pos in 0..len {
+                                $accum_fn(out_sums, 0, ordered, pos * c_channels, c_channels);
+                            }
+                        }
+                    }
+                    FeatureColumn::DenseU4 { packed_bins, .. } => {
+                        if use_tile {
+                            let c_tile = channel_tile_width(nb);
+                            let mut tile =
+                                CacheLineAligned::new([0.0_f64; CHANNEL_HIST_L1D_TILE_F64]);
+                            let mut c_base = 0usize;
+                            while c_base < c_channels {
+                                let c_chunk = (c_channels - c_base).min(c_tile);
+                                tile.value[..nb * c_chunk].fill(0.0);
+                                if c_base == 0 {
+                                    for (pos, &r_u32) in indices.iter().enumerate() {
+                                        let r = r_u32 as usize;
+                                        if r >= num_rows {
+                                            return Err(oob_row_error(CTX, r_u32, num_rows));
+                                        }
+                                        let b = usize::from(unpack_u4_nibble(packed_bins, r));
+                                        if b >= nb {
+                                            return Err(invalid_bin_error(
+                                                CTX,
+                                                pos,
+                                                b as u16,
+                                                meta.num_bins,
+                                            ));
+                                        }
+                                        out_counts[b] += 1;
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels,
+                                            c_chunk,
+                                        );
+                                    }
+                                } else {
+                                    for (pos, &r_u32) in indices.iter().enumerate() {
+                                        let b = usize::from(unpack_u4_nibble(
+                                            packed_bins,
+                                            r_u32 as usize,
+                                        ));
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels + c_base,
+                                            c_chunk,
+                                        );
+                                    }
+                                }
+                                for b in 0..nb {
+                                    out_sums[b * c_channels + c_base
+                                        ..b * c_channels + c_base + c_chunk]
+                                        .copy_from_slice(
+                                            &tile.value[b * c_chunk..(b + 1) * c_chunk],
+                                        );
+                                }
+                                c_base += c_chunk;
+                            }
+                        } else {
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                let r = r_u32 as usize;
+                                if r >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                let b = usize::from(unpack_u4_nibble(packed_bins, r));
+                                if b >= nb {
+                                    return Err(invalid_bin_error(
+                                        CTX,
+                                        pos,
+                                        b as u16,
+                                        meta.num_bins,
+                                    ));
+                                }
+                                out_counts[b] += 1;
+                                $accum_fn(
+                                    out_sums,
+                                    b * c_channels,
+                                    ordered,
+                                    pos * c_channels,
+                                    c_channels,
+                                );
+                            }
+                        }
+                    }
+                    FeatureColumn::DenseU8 { bins } => {
+                        if use_tile {
+                            let c_tile = channel_tile_width(nb);
+                            let mut tile =
+                                CacheLineAligned::new([0.0_f64; CHANNEL_HIST_L1D_TILE_F64]);
+                            let mut c_base = 0usize;
+                            while c_base < c_channels {
+                                let c_chunk = (c_channels - c_base).min(c_tile);
+                                tile.value[..nb * c_chunk].fill(0.0);
+                                if c_base == 0 {
+                                    for (pos, &r_u32) in indices.iter().enumerate() {
+                                        let r = r_u32 as usize;
+                                        if r >= num_rows {
+                                            return Err(oob_row_error(CTX, r_u32, num_rows));
+                                        }
+                                        let b = usize::from(bins[r]);
+                                        if b >= nb {
+                                            return Err(invalid_bin_error(
+                                                CTX,
+                                                pos,
+                                                b as u16,
+                                                meta.num_bins,
+                                            ));
+                                        }
+                                        out_counts[b] += 1;
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels,
+                                            c_chunk,
+                                        );
+                                    }
+                                } else {
+                                    for (pos, &r_u32) in indices.iter().enumerate() {
+                                        let b = usize::from(bins[r_u32 as usize]);
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels + c_base,
+                                            c_chunk,
+                                        );
+                                    }
+                                }
+                                for b in 0..nb {
+                                    out_sums[b * c_channels + c_base
+                                        ..b * c_channels + c_base + c_chunk]
+                                        .copy_from_slice(
+                                            &tile.value[b * c_chunk..(b + 1) * c_chunk],
+                                        );
+                                }
+                                c_base += c_chunk;
+                            }
+                        } else {
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                let r = r_u32 as usize;
+                                if r >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                let b = usize::from(bins[r]);
+                                if b >= nb {
+                                    return Err(invalid_bin_error(
+                                        CTX,
+                                        pos,
+                                        b as u16,
+                                        meta.num_bins,
+                                    ));
+                                }
+                                out_counts[b] += 1;
+                                $accum_fn(
+                                    out_sums,
+                                    b * c_channels,
+                                    ordered,
+                                    pos * c_channels,
+                                    c_channels,
+                                );
+                            }
+                        }
+                    }
+                    FeatureColumn::DenseU16 { bins } => {
+                        if use_tile {
+                            let c_tile = channel_tile_width(nb);
+                            let mut tile =
+                                CacheLineAligned::new([0.0_f64; CHANNEL_HIST_L1D_TILE_F64]);
+                            let mut c_base = 0usize;
+                            while c_base < c_channels {
+                                let c_chunk = (c_channels - c_base).min(c_tile);
+                                tile.value[..nb * c_chunk].fill(0.0);
+                                if c_base == 0 {
+                                    for (pos, &r_u32) in indices.iter().enumerate() {
+                                        let r = r_u32 as usize;
+                                        if r >= num_rows {
+                                            return Err(oob_row_error(CTX, r_u32, num_rows));
+                                        }
+                                        let b = usize::from(bins[r]);
+                                        if b >= nb {
+                                            return Err(invalid_bin_error(
+                                                CTX,
+                                                pos,
+                                                b as u16,
+                                                meta.num_bins,
+                                            ));
+                                        }
+                                        out_counts[b] += 1;
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels,
+                                            c_chunk,
+                                        );
+                                    }
+                                } else {
+                                    for (pos, &r_u32) in indices.iter().enumerate() {
+                                        let b = usize::from(bins[r_u32 as usize]);
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels + c_base,
+                                            c_chunk,
+                                        );
+                                    }
+                                }
+                                for b in 0..nb {
+                                    out_sums[b * c_channels + c_base
+                                        ..b * c_channels + c_base + c_chunk]
+                                        .copy_from_slice(
+                                            &tile.value[b * c_chunk..(b + 1) * c_chunk],
+                                        );
+                                }
+                                c_base += c_chunk;
+                            }
+                        } else {
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                let r = r_u32 as usize;
+                                if r >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                let b = usize::from(bins[r]);
+                                if b >= nb {
+                                    return Err(invalid_bin_error(
+                                        CTX,
+                                        pos,
+                                        b as u16,
+                                        meta.num_bins,
+                                    ));
+                                }
+                                out_counts[b] += 1;
+                                $accum_fn(
+                                    out_sums,
+                                    b * c_channels,
+                                    ordered,
+                                    pos * c_channels,
+                                    c_channels,
+                                );
+                            }
+                        }
+                    }
+                    FeatureColumn::SparseU8 {
+                        row_indices,
+                        bins,
+                        most_freq_bin,
+                        ..
+                    } => {
+                        let mfb = usize::from(*most_freq_bin);
+                        if mfb >= nb {
+                            return Err(invalid_bin_error(
+                                CTX,
+                                0,
+                                u16::from(*most_freq_bin),
+                                meta.num_bins,
+                            ));
+                        }
+                        if indices_sorted {
+                            let first_r = indices[0] as usize;
+                            let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                let r = r_u32 as usize;
+                                if r >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                                    let next = sp + 1;
+                                    if next < row_indices.len() && (row_indices[next] as usize) < r
+                                    {
+                                        sp += row_indices[sp..]
+                                            .partition_point(|&sr| (sr as usize) < r);
+                                    } else {
+                                        sp = next;
+                                    }
+                                }
+                                if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                                    let val = usize::from(bins[sp]);
+                                    if val >= nb {
+                                        return Err(invalid_bin_error(
+                                            CTX,
+                                            pos,
+                                            val as u16,
+                                            meta.num_bins,
+                                        ));
+                                    }
+                                    out_counts[val] += 1;
+                                    $accum_fn(
+                                        out_sums,
+                                        val * c_channels,
+                                        ordered,
+                                        pos * c_channels,
+                                        c_channels,
+                                    );
+                                }
+                            }
+                        } else {
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                if (r_u32 as usize) >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                                    let val = usize::from(bins[sp]);
+                                    if val >= nb {
+                                        return Err(invalid_bin_error(
+                                            CTX,
+                                            pos,
+                                            val as u16,
+                                            meta.num_bins,
+                                        ));
+                                    }
+                                    out_counts[val] += 1;
+                                    $accum_fn(
+                                        out_sums,
+                                        val * c_channels,
+                                        ordered,
+                                        pos * c_channels,
+                                        c_channels,
+                                    );
+                                }
+                            }
+                        }
+                        if reconstruct_sparse_mfb
+                            && reconstruct_mfb(
+                                out_sums, out_counts, nb, mfb, c_channels, node_sums, len as u32,
+                            ) == SubtractionStatus::NeedsRecompute
+                        {
+                            let mfb_off = mfb * c_channels;
+                            out_sums[mfb_off..mfb_off + c_channels].fill(0.0);
+                            out_counts[mfb] = 0;
+                            if indices_sorted {
+                                let first_r = indices[0] as usize;
+                                let mut sp =
+                                    row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                                for (pos, &r_u32) in indices.iter().enumerate() {
+                                    let r = r_u32 as usize;
+                                    if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                                        let next = sp + 1;
+                                        if next < row_indices.len()
+                                            && (row_indices[next] as usize) < r
+                                        {
+                                            sp += row_indices[sp..]
+                                                .partition_point(|&sr| (sr as usize) < r);
+                                        } else {
+                                            sp = next;
+                                        }
+                                    }
+                                    if !(sp < row_indices.len() && (row_indices[sp] as usize) == r)
+                                    {
+                                        out_counts[mfb] += 1;
+                                        $accum_fn(
+                                            out_sums,
+                                            mfb_off,
+                                            ordered,
+                                            pos * c_channels,
+                                            c_channels,
+                                        );
+                                    }
+                                }
+                            } else {
+                                for (pos, &r_u32) in indices.iter().enumerate() {
+                                    if row_indices.binary_search(&r_u32).is_err() {
+                                        out_counts[mfb] += 1;
+                                        $accum_fn(
+                                            out_sums,
+                                            mfb_off,
+                                            ordered,
+                                            pos * c_channels,
+                                            c_channels,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    FeatureColumn::SparseU16 {
+                        row_indices,
+                        bins,
+                        most_freq_bin,
+                        ..
+                    } => {
+                        let mfb = usize::from(*most_freq_bin);
+                        if mfb >= nb {
+                            return Err(invalid_bin_error(CTX, 0, *most_freq_bin, meta.num_bins));
+                        }
+                        if indices_sorted {
+                            let first_r = indices[0] as usize;
+                            let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                let r = r_u32 as usize;
+                                if r >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                                    let next = sp + 1;
+                                    if next < row_indices.len() && (row_indices[next] as usize) < r
+                                    {
+                                        sp += row_indices[sp..]
+                                            .partition_point(|&sr| (sr as usize) < r);
+                                    } else {
+                                        sp = next;
+                                    }
+                                }
+                                if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                                    let val = usize::from(bins[sp]);
+                                    if val >= nb {
+                                        return Err(invalid_bin_error(
+                                            CTX,
+                                            pos,
+                                            val as u16,
+                                            meta.num_bins,
+                                        ));
+                                    }
+                                    out_counts[val] += 1;
+                                    $accum_fn(
+                                        out_sums,
+                                        val * c_channels,
+                                        ordered,
+                                        pos * c_channels,
+                                        c_channels,
+                                    );
+                                }
+                            }
+                        } else {
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                if (r_u32 as usize) >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                                    let val = usize::from(bins[sp]);
+                                    if val >= nb {
+                                        return Err(invalid_bin_error(
+                                            CTX,
+                                            pos,
+                                            val as u16,
+                                            meta.num_bins,
+                                        ));
+                                    }
+                                    out_counts[val] += 1;
+                                    $accum_fn(
+                                        out_sums,
+                                        val * c_channels,
+                                        ordered,
+                                        pos * c_channels,
+                                        c_channels,
+                                    );
+                                }
+                            }
+                        }
+                        if reconstruct_sparse_mfb
+                            && reconstruct_mfb(
+                                out_sums, out_counts, nb, mfb, c_channels, node_sums, len as u32,
+                            ) == SubtractionStatus::NeedsRecompute
+                        {
+                            let mfb_off = mfb * c_channels;
+                            out_sums[mfb_off..mfb_off + c_channels].fill(0.0);
+                            out_counts[mfb] = 0;
+                            if indices_sorted {
+                                let first_r = indices[0] as usize;
+                                let mut sp =
+                                    row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                                for (pos, &r_u32) in indices.iter().enumerate() {
+                                    let r = r_u32 as usize;
+                                    if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                                        let next = sp + 1;
+                                        if next < row_indices.len()
+                                            && (row_indices[next] as usize) < r
+                                        {
+                                            sp += row_indices[sp..]
+                                                .partition_point(|&sr| (sr as usize) < r);
+                                        } else {
+                                            sp = next;
+                                        }
+                                    }
+                                    if !(sp < row_indices.len() && (row_indices[sp] as usize) == r)
+                                    {
+                                        out_counts[mfb] += 1;
+                                        $accum_fn(
+                                            out_sums,
+                                            mfb_off,
+                                            ordered,
+                                            pos * c_channels,
+                                            c_channels,
+                                        );
+                                    }
+                                }
+                            } else {
+                                for (pos, &r_u32) in indices.iter().enumerate() {
+                                    if row_indices.binary_search(&r_u32).is_err() {
+                                        out_counts[mfb] += 1;
+                                        $accum_fn(
+                                            out_sums,
+                                            mfb_off,
+                                            ordered,
+                                            pos * c_channels,
+                                            c_channels,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            #[target_feature(enable = "avx2")]
+            pub(super) fn $bundle_contig_fn(
+                col: &BundledColumn,
+                row_range: Range<usize>,
+                ordered: &[$ty],
+                c_channels: usize,
+                lut: &ChannelEffectiveLut<'_>,
+                slot_len: usize,
+                group_sums: &mut [f64],
+                group_counts: &mut [u32],
+                zero_output: bool,
+            ) -> Result<()> {
+                const CTX: &str = "accum_channel_bundle_raw_contiguous";
+                if zero_output {
+                    group_sums[..slot_len * c_channels].fill(0.0);
+                    group_counts[..slot_len].fill(0);
+                }
+                let len = row_range.len();
+                if len == 0 {
+                    return Ok(());
+                }
+                let start = row_range.start;
+                let end = row_range.end;
+
+                let mut scatter_bb = |bb: usize, pos: usize| -> Result<()> {
+                    let rel_u32 = lut.resolve(CTX, bb)?;
+                    if rel_u32 != INACTIVE_BUNDLE_BIN_SLOT {
+                        let rel = rel_u32 as usize;
+                        if rel >= slot_len {
+                            return Err(ArborError::InvalidData {
+                                context: CTX,
+                                reason: format!(
+                                    "bundle lut slot {rel} out of bounds for slot_len={slot_len}"
+                                ),
+                            });
+                        }
+                        group_counts[rel] += 1;
+                        $accum_fn(
+                            group_sums,
+                            rel * c_channels,
+                            ordered,
+                            pos * c_channels,
+                            c_channels,
+                        );
+                    }
+                    Ok(())
+                };
+
+                match col {
+                    BundledColumn::DenseU8 { bins } => {
+                        for (pos, &bb) in bins[start..end].iter().enumerate() {
+                            scatter_bb(usize::from(bb), pos)?;
+                        }
+                    }
+                    BundledColumn::DenseU16 { bins } => {
+                        for (pos, &bb) in bins[start..end].iter().enumerate() {
+                            scatter_bb(usize::from(bb), pos)?;
+                        }
+                    }
+                    BundledColumn::SparseU8 {
+                        row_indices, bins, ..
+                    } => {
+                        let mut sp = row_indices.partition_point(|&r| (r as usize) < start);
+                        while sp < row_indices.len() {
+                            let r = row_indices[sp] as usize;
+                            if r >= end {
+                                break;
+                            }
+                            scatter_bb(usize::from(bins[sp]), r - start)?;
+                            sp += 1;
+                        }
+                    }
+                    BundledColumn::SparseU16 {
+                        row_indices, bins, ..
+                    } => {
+                        let mut sp = row_indices.partition_point(|&r| (r as usize) < start);
+                        while sp < row_indices.len() {
+                            let r = row_indices[sp] as usize;
+                            if r >= end {
+                                break;
+                            }
+                            scatter_bb(usize::from(bins[sp]), r - start)?;
+                            sp += 1;
+                        }
+                    }
+                }
+                Ok(())
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            #[target_feature(enable = "avx2")]
+            pub(super) fn $bundle_indexed_fn(
+                col: &BundledColumn,
+                indices: &[u32],
+                indices_sorted: bool,
+                ordered: &[$ty],
+                c_channels: usize,
+                lut: &ChannelEffectiveLut<'_>,
+                slot_len: usize,
+                group_sums: &mut [f64],
+                group_counts: &mut [u32],
+                zero_output: bool,
+            ) -> Result<()> {
+                const CTX: &str = "accum_channel_bundle_raw_indexed";
+                if zero_output {
+                    group_sums[..slot_len * c_channels].fill(0.0);
+                    group_counts[..slot_len].fill(0);
+                }
+                if indices.is_empty() {
+                    return Ok(());
+                }
+                let num_rows = col.num_rows();
+
+                let mut scatter_bb = |bb: usize, pos: usize| -> Result<()> {
+                    let rel_u32 = lut.resolve(CTX, bb)?;
+                    if rel_u32 != INACTIVE_BUNDLE_BIN_SLOT {
+                        let rel = rel_u32 as usize;
+                        if rel >= slot_len {
+                            return Err(ArborError::InvalidData {
+                                context: CTX,
+                                reason: format!(
+                                    "bundle lut slot {rel} out of bounds for slot_len={slot_len}"
+                                ),
+                            });
+                        }
+                        group_counts[rel] += 1;
+                        $accum_fn(
+                            group_sums,
+                            rel * c_channels,
+                            ordered,
+                            pos * c_channels,
+                            c_channels,
+                        );
+                    }
+                    Ok(())
+                };
+
+                match col {
+                    BundledColumn::DenseU8 { bins } => {
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            let r = r_u32 as usize;
+                            if r >= num_rows {
+                                return Err(oob_row_error(CTX, r_u32, num_rows));
+                            }
+                            scatter_bb(usize::from(bins[r]), pos)?;
+                        }
+                    }
+                    BundledColumn::DenseU16 { bins } => {
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            let r = r_u32 as usize;
+                            if r >= num_rows {
+                                return Err(oob_row_error(CTX, r_u32, num_rows));
+                            }
+                            scatter_bb(usize::from(bins[r]), pos)?;
+                        }
+                    }
+                    BundledColumn::SparseU8 {
+                        row_indices, bins, ..
+                    } => {
+                        if indices_sorted {
+                            let first_r = indices[0] as usize;
+                            let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                let r = r_u32 as usize;
+                                if r >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                                    let next = sp + 1;
+                                    if next < row_indices.len() && (row_indices[next] as usize) < r
+                                    {
+                                        sp += row_indices[sp..]
+                                            .partition_point(|&sr| (sr as usize) < r);
+                                    } else {
+                                        sp = next;
+                                    }
+                                }
+                                if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                                    scatter_bb(usize::from(bins[sp]), pos)?;
+                                }
+                            }
+                        } else {
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                if (r_u32 as usize) >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                                    scatter_bb(usize::from(bins[sp]), pos)?;
+                                }
+                            }
+                        }
+                    }
+                    BundledColumn::SparseU16 {
+                        row_indices, bins, ..
+                    } => {
+                        if indices_sorted {
+                            let first_r = indices[0] as usize;
+                            let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                let r = r_u32 as usize;
+                                if r >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                                    let next = sp + 1;
+                                    if next < row_indices.len() && (row_indices[next] as usize) < r
+                                    {
+                                        sp += row_indices[sp..]
+                                            .partition_point(|&sr| (sr as usize) < r);
+                                    } else {
+                                        sp = next;
+                                    }
+                                }
+                                if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                                    scatter_bb(usize::from(bins[sp]), pos)?;
+                                }
+                            }
+                        } else {
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                if (r_u32 as usize) >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                                    scatter_bb(usize::from(bins[sp]), pos)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+        };
+    }
+
+    impl_build_col_avx2!(
+        build_col_contig_f32,
+        build_col_indexed_f32,
+        accum_bundle_contig_f32,
+        accum_bundle_indexed_f32,
+        f32,
+        accum_f32_row
+    );
+    impl_build_col_avx2!(
+        build_col_contig_f64,
+        build_col_indexed_f64,
+        accum_bundle_contig_f64,
+        accum_bundle_indexed_f64,
+        f64,
+        accum_f64_row
+    );
+
+    // ---- AVX2 27B Sufficient-Statistic Kernels (0-ULP 8-Lane Non-FMA) ----
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn reduce_8_f64(lo: __m256d, hi: __m256d) -> f64 {
+        let s4 = _mm256_add_pd(lo, hi);
+        let s2 = _mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd::<1>(s4));
+        let s1 = _mm_add_sd(s2, _mm_unpackhi_pd(s2, s2));
+        _mm_cvtsd_f64(s1)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    #[allow(unsafe_code)]
+    fn gather_4_f64(values: &[f64], rows: &[u32], base: usize) -> __m256d {
+        if values.len() <= (i32::MAX as usize) + 1 {
+            let idx = load_u32_4(rows, base);
+            let ptr = values.as_ptr();
+            // SAFETY: Caller pre-validated every lane in `rows[base..base + 4]` is `< values.len()`
+            // and `values.len() <= i32::MAX as usize + 1`, so every lane is a non-negative `i32`
+            // index strictly within `values`'s live provenance.
+            unsafe { _mm256_i32gather_pd::<8>(ptr, idx) }
+        } else {
+            _mm256_set_pd(
+                values[rows[base + 3] as usize],
+                values[rows[base + 2] as usize],
+                values[rows[base + 1] as usize],
+                values[rows[base] as usize],
+            )
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn nibble_to_left_mask_4(nibble: u8) -> __m256d {
+        let m = _mm256_set1_epi64x(i64::from(nibble));
+        let bits = _mm256_set_epi64x(8, 4, 2, 1);
+        _mm256_castsi256_pd(_mm256_cmpeq_epi64(_mm256_and_si256(m, bits), bits))
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn accumulate_indexed_sums_f64(
+        rows: &[u32],
+        values: &[f64],
+        weights: Option<&[f64]>,
+    ) -> (f64, f64) {
+        let m = rows.len();
+        let main_end = m & !7;
+        if let Some(w) = weights {
+            let mut acc_w_lo = _mm256_setzero_pd();
+            let mut acc_w_hi = _mm256_setzero_pd();
+            let mut acc_wy_lo = _mm256_setzero_pd();
+            let mut acc_wy_hi = _mm256_setzero_pd();
+            let mut base = 0usize;
+            while base < main_end {
+                let w_lo = gather_4_f64(w, rows, base);
+                let w_hi = gather_4_f64(w, rows, base + 4);
+                let y_lo = gather_4_f64(values, rows, base);
+                let y_hi = gather_4_f64(values, rows, base + 4);
+                let p_lo = _mm256_mul_pd(w_lo, y_lo);
+                let p_hi = _mm256_mul_pd(w_hi, y_hi);
+                acc_w_lo = _mm256_add_pd(acc_w_lo, w_lo);
+                acc_w_hi = _mm256_add_pd(acc_w_hi, w_hi);
+                acc_wy_lo = _mm256_add_pd(acc_wy_lo, p_lo);
+                acc_wy_hi = _mm256_add_pd(acc_wy_hi, p_hi);
+                base += 8;
+            }
+            let mut sum_w = reduce_8_f64(acc_w_lo, acc_w_hi);
+            let mut sum_wy = reduce_8_f64(acc_wy_lo, acc_wy_hi);
+            for &r_u32 in &rows[main_end..m] {
+                let r = r_u32 as usize;
+                let wi = w[r];
+                sum_w += wi;
+                sum_wy += wi * values[r];
+            }
+            (sum_w, sum_wy)
+        } else {
+            let mut acc_wy_lo = _mm256_setzero_pd();
+            let mut acc_wy_hi = _mm256_setzero_pd();
+            let mut base = 0usize;
+            while base < main_end {
+                let y_lo = gather_4_f64(values, rows, base);
+                let y_hi = gather_4_f64(values, rows, base + 4);
+                acc_wy_lo = _mm256_add_pd(acc_wy_lo, y_lo);
+                acc_wy_hi = _mm256_add_pd(acc_wy_hi, y_hi);
+                base += 8;
+            }
+            let mut sum_wy = reduce_8_f64(acc_wy_lo, acc_wy_hi);
+            for &r_u32 in &rows[main_end..m] {
+                sum_wy += values[r_u32 as usize];
+            }
+            (f64::from(m as u32), sum_wy)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn accumulate_split_stats_f64(
+        rows: &[u32],
+        values: &[f64],
+        weights: Option<&[f64]>,
+        column: PartitionColumn<'_>,
+        decision: SplitDecision<'_>,
+        lut: &[u64; 4],
+        part_backend: ResolvedPartitionBackend,
+    ) -> Result<SplitSufficientStatsF64> {
+        let m = rows.len();
+        let num_rows = column.num_rows();
+        let mut left_count = 0u32;
+        let mut l_wy_lo = _mm256_setzero_pd();
+        let mut l_wy_hi = _mm256_setzero_pd();
+        let mut r_wy_lo = _mm256_setzero_pd();
+        let mut r_wy_hi = _mm256_setzero_pd();
+        let mut l_w_lo = _mm256_setzero_pd();
+        let mut l_w_hi = _mm256_setzero_pd();
+        let mut r_w_lo = _mm256_setzero_pd();
+        let mut r_w_hi = _mm256_setzero_pd();
+        let mut tail_left_bits = [0u64; 8];
+        let mut tail_offset_in_block = 0usize;
+        let mut tail_rows: &[u32] = &[];
+
+        for chunk in rows.chunks(DECISION_BLOCK_ROWS) {
+            let (left_bits, block_left_u16) =
+                eval_block_dispatch(chunk, column, decision, lut, part_backend)
+                    .map_err(|e| e.into_arbor_error(num_rows))?;
+            left_count += u32::from(block_left_u16);
+
+            let chunk_main = chunk.len() & !7;
+            let steps = chunk_main >> 3;
+            if let Some(w) = weights {
+                for step in 0..steps {
+                    let left_mask = ((left_bits[step >> 3] >> ((step & 7) << 3)) & 0xFF) as u8;
+                    let lm_lo = nibble_to_left_mask_4(left_mask & 0x0F);
+                    let lm_hi = nibble_to_left_mask_4(left_mask >> 4);
+                    let base = step << 3;
+                    let w_lo = gather_4_f64(w, chunk, base);
+                    let w_hi = gather_4_f64(w, chunk, base + 4);
+                    let y_lo = gather_4_f64(values, chunk, base);
+                    let y_hi = gather_4_f64(values, chunk, base + 4);
+                    let p_lo = _mm256_mul_pd(w_lo, y_lo);
+                    let p_hi = _mm256_mul_pd(w_hi, y_hi);
+                    l_w_lo = _mm256_add_pd(l_w_lo, _mm256_and_pd(lm_lo, w_lo));
+                    r_w_lo = _mm256_add_pd(r_w_lo, _mm256_andnot_pd(lm_lo, w_lo));
+                    l_w_hi = _mm256_add_pd(l_w_hi, _mm256_and_pd(lm_hi, w_hi));
+                    r_w_hi = _mm256_add_pd(r_w_hi, _mm256_andnot_pd(lm_hi, w_hi));
+                    l_wy_lo = _mm256_add_pd(l_wy_lo, _mm256_and_pd(lm_lo, p_lo));
+                    r_wy_lo = _mm256_add_pd(r_wy_lo, _mm256_andnot_pd(lm_lo, p_lo));
+                    l_wy_hi = _mm256_add_pd(l_wy_hi, _mm256_and_pd(lm_hi, p_hi));
+                    r_wy_hi = _mm256_add_pd(r_wy_hi, _mm256_andnot_pd(lm_hi, p_hi));
+                }
+            } else {
+                for step in 0..steps {
+                    let left_mask = ((left_bits[step >> 3] >> ((step & 7) << 3)) & 0xFF) as u8;
+                    let lm_lo = nibble_to_left_mask_4(left_mask & 0x0F);
+                    let lm_hi = nibble_to_left_mask_4(left_mask >> 4);
+                    let base = step << 3;
+                    let y_lo = gather_4_f64(values, chunk, base);
+                    let y_hi = gather_4_f64(values, chunk, base + 4);
+                    l_wy_lo = _mm256_add_pd(l_wy_lo, _mm256_and_pd(lm_lo, y_lo));
+                    r_wy_lo = _mm256_add_pd(r_wy_lo, _mm256_andnot_pd(lm_lo, y_lo));
+                    l_wy_hi = _mm256_add_pd(l_wy_hi, _mm256_and_pd(lm_hi, y_hi));
+                    r_wy_hi = _mm256_add_pd(r_wy_hi, _mm256_andnot_pd(lm_hi, y_hi));
+                }
+            }
+            if chunk_main < chunk.len() {
+                tail_left_bits = left_bits;
+                tail_offset_in_block = chunk_main;
+                tail_rows = &chunk[chunk_main..];
+            }
+        }
+
+        let mut l_sum_wy = reduce_8_f64(l_wy_lo, l_wy_hi);
+        let mut r_sum_wy = reduce_8_f64(r_wy_lo, r_wy_hi);
+        let right_count = (m as u32) - left_count;
+        let (mut l_sum_w, mut r_sum_w) = if weights.is_some() {
+            (reduce_8_f64(l_w_lo, l_w_hi), reduce_8_f64(r_w_lo, r_w_hi))
+        } else {
+            (f64::from(left_count), f64::from(right_count))
+        };
+
+        if let Some(w) = weights {
+            for (i, &r_u32) in tail_rows.iter().enumerate() {
+                let bit_pos = tail_offset_in_block + i;
+                let go_left = ((tail_left_bits[bit_pos >> 6] >> (bit_pos & 63)) & 1) != 0;
+                let r = r_u32 as usize;
+                let wi = w[r];
+                let prod = wi * values[r];
+                if go_left {
+                    l_sum_w += wi;
+                    l_sum_wy += prod;
+                } else {
+                    r_sum_w += wi;
+                    r_sum_wy += prod;
+                }
+            }
+        } else {
+            for (i, &r_u32) in tail_rows.iter().enumerate() {
+                let bit_pos = tail_offset_in_block + i;
+                let go_left = ((tail_left_bits[bit_pos >> 6] >> (bit_pos & 63)) & 1) != 0;
+                let v = values[r_u32 as usize];
+                if go_left {
+                    l_sum_wy += v;
+                } else {
+                    r_sum_wy += v;
+                }
+            }
+        }
+
+        Ok(SplitSufficientStatsF64 {
+            left_count,
+            left_sum_w: l_sum_w,
+            left_sum_wy: l_sum_wy,
+            right_count,
+            right_sum_w: r_sum_w,
+            right_sum_wy: r_sum_wy,
+        })
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn accumulate_leaf_stats_by_id_f64(
+        leaf_ids: &[u32],
+        values: &[f64],
+        weights: Option<&[f64]>,
+        num_leaves: usize,
+        out_counts: &mut [u32],
+        out_sum_w: &mut [f64],
+        out_sum_wy: &mut [f64],
+    ) {
+        out_counts[..num_leaves].fill(0);
+        out_sum_w[..num_leaves].fill(0.0);
+        out_sum_wy[..num_leaves].fill(0.0);
+        let m = leaf_ids.len();
+        if m == 0 {
+            return;
+        }
+        if let Some(w) = weights {
+            let mut wy_tile = CacheLineAligned::new([0.0_f64; LEAF_STATS_TILE_LEN]);
+            let mut base = 0usize;
+            while base < m {
+                let tile_len = (m - base).min(LEAF_STATS_TILE_LEN);
+                let mut k = 0usize;
+                while k + 4 <= tile_len {
+                    let vw = load_f64_4(w, base + k);
+                    let vy = load_f64_4(values, base + k);
+                    store_f64_4(&mut wy_tile.value, k, _mm256_mul_pd(vw, vy));
+                    k += 4;
+                }
+                while k < tile_len {
+                    wy_tile.value[k] = w[base + k] * values[base + k];
+                    k += 1;
+                }
+                for j in 0..tile_len {
+                    let lid = leaf_ids[base + j] as usize;
+                    out_counts[lid] += 1;
+                    out_sum_w[lid] += w[base + j];
+                    out_sum_wy[lid] += wy_tile.value[j];
+                }
+                base += tile_len;
+            }
+        } else {
+            for i in 0..m {
+                let lid = leaf_ids[i] as usize;
+                out_counts[lid] += 1;
+                out_sum_wy[lid] += values[i];
+            }
+            if m <= i32::MAX as usize {
+                let mut l = 0usize;
+                while l + 4 <= num_leaves {
+                    let vc = load_u32_4(out_counts, l);
+                    store_f64_4(out_sum_w, l, _mm256_cvtepi32_pd(vc));
+                    l += 4;
+                }
+                while l < num_leaves {
+                    out_sum_w[l] = f64::from(out_counts[l]);
+                    l += 1;
+                }
+            } else {
+                for l in 0..num_leaves {
+                    out_sum_w[l] = f64::from(out_counts[l]);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// x86_64 AVX-512 Kernels for General C-Channel Histograms & 27B Sufficient Stats
+// ============================================================================
+
+#[cfg(target_arch = "x86_64")]
+mod channel_simd_avx512 {
+    use core::arch::x86_64::{
+        __m128d, __m128i, __m256, __m256d, __m512d, __m512i, __mmask8, _CMP_LE_OQ, _CMP_LT_OQ,
+        _mm_add_pd, _mm_add_sd, _mm_castsi128_ps, _mm_cvtps_pd, _mm_cvtsd_f64, _mm_loadl_epi64,
+        _mm_loadu_pd, _mm_loadu_ps, _mm_storeu_pd, _mm_unpackhi_pd, _mm256_add_pd,
+        _mm256_castpd256_pd128, _mm256_cvtps_pd, _mm256_extractf128_pd, _mm256_loadu_pd,
+        _mm256_loadu_ps, _mm256_storeu_pd, _mm512_add_epi32, _mm512_add_pd, _mm512_andnot_pd,
+        _mm512_castpd512_pd256, _mm512_extractf64x4_pd, _mm512_loadu_pd, _mm512_loadu_si512,
+        _mm512_mul_pd, _mm512_set1_pd, _mm512_setzero_pd, _mm512_storeu_pd, _mm512_storeu_si512,
+        _mm512_sub_pd,
+    };
+    #[cfg(not(miri))]
+    use core::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm512_cmp_pd_mask, _mm512_cvtepu32_pd, _mm512_cvtps_pd,
+        _mm512_i32gather_pd, _mm512_mask_add_pd, _mm512_max_pd,
+    };
+    #[cfg(miri)]
+    use core::arch::x86_64::{
+        _mm256_castps256_ps128, _mm256_cmp_pd, _mm256_extractf128_ps, _mm256_max_pd,
+        _mm256_movemask_pd, _mm512_insertf64x4,
+    };
+    use core::ops::Range;
+
+    use super::{
+        CANCELLATION_RATIO_LIMIT, CHANNEL_HIST_L1D_TILE_F64, ChannelEffectiveLut,
+        LEAF_STATS_TILE_LEN, SplitSufficientStatsF64, channel_tile_width,
+        check_channel_cancellation_f64, count_overflow_error, invalid_bin_error, oob_row_error,
+        should_tile_channels, unpack_u4_nibble,
+    };
+    use crate::dataset::{
+        BundledColumn, FeatureColumn, FeatureColumnMeta, INACTIVE_BUNDLE_BIN_SLOT,
+    };
+    use crate::error::{ArborError, Result};
+    use crate::kernels::histogram::SubtractionStatus;
+    use crate::parallel::CacheLineAligned;
+    use crate::partition::{
+        DECISION_BLOCK_ROWS, PartitionColumn, ResolvedPartitionBackend, SplitDecision,
+        eval_block_dispatch,
+    };
+
+    // ---- Single-Op Strict-Provenance Load/Store Helpers (Zero Masked Stores) ----
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[allow(unsafe_code)]
+    fn load_f64_2(slice: &[f64], off: usize) -> __m128d {
+        let sub = &slice[off..off + 2];
+        let ptr = sub.as_ptr();
+        // SAFETY: `sub` spans 2 live initialized `f64`s (16B provenance).
+        unsafe { _mm_loadu_pd(ptr) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[allow(unsafe_code)]
+    fn store_f64_2(slice: &mut [f64], off: usize, v: __m128d) {
+        let sub = &mut slice[off..off + 2];
+        let ptr = sub.as_mut_ptr();
+        // SAFETY: `sub` spans 2 live writable `f64`s (16B provenance).
+        unsafe { _mm_storeu_pd(ptr, v) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[allow(unsafe_code)]
+    fn load_f64_4(slice: &[f64], off: usize) -> __m256d {
+        let sub = &slice[off..off + 4];
+        let ptr = sub.as_ptr();
+        // SAFETY: `sub` spans 4 live initialized `f64`s (32B provenance).
+        unsafe { _mm256_loadu_pd(ptr) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[allow(unsafe_code)]
+    fn store_f64_4(slice: &mut [f64], off: usize, v: __m256d) {
+        let sub = &mut slice[off..off + 4];
+        let ptr = sub.as_mut_ptr();
+        // SAFETY: `sub` spans 4 live writable `f64`s (32B provenance).
+        unsafe { _mm256_storeu_pd(ptr, v) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[allow(unsafe_code)]
+    fn load_f64_8(slice: &[f64], off: usize) -> __m512d {
+        let sub = &slice[off..off + 8];
+        let ptr = sub.as_ptr();
+        // SAFETY: `sub` spans 8 live initialized `f64`s (64B provenance).
+        unsafe { _mm512_loadu_pd(ptr) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[allow(unsafe_code)]
+    fn store_f64_8(slice: &mut [f64], off: usize, v: __m512d) {
+        let sub = &mut slice[off..off + 8];
+        let ptr = sub.as_mut_ptr();
+        // SAFETY: `sub` spans 8 live writable `f64`s (64B provenance).
+        unsafe { _mm512_storeu_pd(ptr, v) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    fn cvtps_pd_512(v: __m256) -> __m512d {
+        #[cfg(not(miri))]
+        {
+            _mm512_cvtps_pd(v)
+        }
+        #[cfg(miri)]
+        {
+            let lo = _mm256_cvtps_pd(_mm256_castps256_ps128(v));
+            let hi = _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(v));
+            let mut out = _mm512_setzero_pd();
+            out = _mm512_insertf64x4::<0>(out, lo);
+            _mm512_insertf64x4::<1>(out, hi)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[allow(unsafe_code)]
+    fn load_f32_2_widen(slice: &[f32], off: usize) -> __m128d {
+        let sub = &slice[off..off + 2];
+        let ptr = sub.as_ptr().cast::<__m128i>();
+        // SAFETY: `sub` spans 2 live initialized `f32`s (8B provenance).
+        let raw = unsafe { _mm_loadl_epi64(ptr) };
+        _mm_cvtps_pd(_mm_castsi128_ps(raw))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[allow(unsafe_code)]
+    fn load_f32_4_widen(slice: &[f32], off: usize) -> __m256d {
+        let sub = &slice[off..off + 4];
+        let ptr = sub.as_ptr();
+        // SAFETY: `sub` spans 4 live initialized `f32`s (16B provenance).
+        let v = unsafe { _mm_loadu_ps(ptr) };
+        _mm256_cvtps_pd(v)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[allow(unsafe_code)]
+    fn load_f32_8_widen(slice: &[f32], off: usize) -> __m512d {
+        let sub = &slice[off..off + 8];
+        let ptr = sub.as_ptr();
+        // SAFETY: `sub` spans 8 live initialized `f32`s (32B provenance).
+        let v = unsafe { _mm256_loadu_ps(ptr) };
+        cvtps_pd_512(v)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[allow(unsafe_code)]
+    fn load_u32_16(slice: &[u32], off: usize) -> __m512i {
+        let sub = &slice[off..off + 16];
+        let ptr = sub.as_ptr().cast::<__m512i>();
+        // SAFETY: `sub` spans 16 live initialized `u32`s (64B provenance).
+        unsafe { _mm512_loadu_si512(ptr) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[allow(unsafe_code)]
+    fn store_u32_16(slice: &mut [u32], off: usize, v: __m512i) {
+        let sub = &mut slice[off..off + 16];
+        let ptr = sub.as_mut_ptr().cast::<__m512i>();
+        // SAFETY: `sub` spans 16 live writable `u32`s (64B provenance).
+        unsafe { _mm512_storeu_si512(ptr, v) };
+    }
+
+    #[cfg(not(miri))]
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[allow(unsafe_code)]
+    fn load_u32_8(slice: &[u32], off: usize) -> __m256i {
+        let sub = &slice[off..off + 8];
+        let ptr = sub.as_ptr().cast::<__m256i>();
+        // SAFETY: `sub` spans 8 live initialized `u32`s (32B provenance).
+        unsafe { _mm256_loadu_si256(ptr) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    fn cmp_pd_mask_512<const IMM8: i32>(a: __m512d, b: __m512d) -> __mmask8 {
+        #[cfg(not(miri))]
+        {
+            _mm512_cmp_pd_mask::<IMM8>(a, b)
+        }
+        #[cfg(miri)]
+        {
+            let a_lo = _mm512_castpd512_pd256(a);
+            let a_hi = _mm512_extractf64x4_pd::<1>(a);
+            let b_lo = _mm512_castpd512_pd256(b);
+            let b_hi = _mm512_extractf64x4_pd::<1>(b);
+            let lo = _mm256_movemask_pd(_mm256_cmp_pd::<IMM8>(a_lo, b_lo)) as u8;
+            let hi = _mm256_movemask_pd(_mm256_cmp_pd::<IMM8>(a_hi, b_hi)) as u8;
+            lo | (hi << 4)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    fn max_pd_512(a: __m512d, b: __m512d) -> __m512d {
+        #[cfg(not(miri))]
+        {
+            _mm512_max_pd(a, b)
+        }
+        #[cfg(miri)]
+        {
+            let lo = _mm256_max_pd(_mm512_castpd512_pd256(a), _mm512_castpd512_pd256(b));
+            let hi = _mm256_max_pd(
+                _mm512_extractf64x4_pd::<1>(a),
+                _mm512_extractf64x4_pd::<1>(b),
+            );
+            let mut out = _mm512_setzero_pd();
+            out = _mm512_insertf64x4::<0>(out, lo);
+            _mm512_insertf64x4::<1>(out, hi)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    fn mask_add_pd_512(acc: __m512d, k: __mmask8, term: __m512d) -> __m512d {
+        #[cfg(not(miri))]
+        {
+            _mm512_mask_add_pd(acc, k, acc, term)
+        }
+        #[cfg(miri)]
+        {
+            let mut a = [0.0_f64; 8];
+            let mut b = [0.0_f64; 8];
+            store_f64_8(&mut a, 0, acc);
+            store_f64_8(&mut b, 0, term);
+            for l in 0..8 {
+                if ((k >> l) & 1) != 0 {
+                    a[l] += b[l];
+                }
+            }
+            load_f64_8(&a, 0)
+        }
+    }
+
+    /// Unmasked width-decomposed (`8 / 4 / 2 / 1`) `f64 += f64` row accumulation.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    pub(super) fn accum_f64_row(
+        dst: &mut [f64],
+        dst_off: usize,
+        src: &[f64],
+        src_off: usize,
+        c_len: usize,
+    ) {
+        let mut c = 0usize;
+        while c + 8 <= c_len {
+            let h = load_f64_8(dst, dst_off + c);
+            let s = load_f64_8(src, src_off + c);
+            store_f64_8(dst, dst_off + c, _mm512_add_pd(h, s));
+            c += 8;
+        }
+        let rem = c_len - c;
+        if (rem & 4) != 0 {
+            let h = load_f64_4(dst, dst_off + c);
+            let s = load_f64_4(src, src_off + c);
+            store_f64_4(dst, dst_off + c, _mm256_add_pd(h, s));
+            c += 4;
+        }
+        if (rem & 2) != 0 {
+            let h = load_f64_2(dst, dst_off + c);
+            let s = load_f64_2(src, src_off + c);
+            store_f64_2(dst, dst_off + c, _mm_add_pd(h, s));
+            c += 2;
+        }
+        if (rem & 1) != 0 {
+            dst[dst_off + c] += src[src_off + c];
+        }
+    }
+
+    /// Unmasked width-decomposed (`8 / 4 / 2 / 1`) widening `f64 += f64::from(f32)` row accumulation.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    pub(super) fn accum_f32_row(
+        dst: &mut [f64],
+        dst_off: usize,
+        src: &[f32],
+        src_off: usize,
+        c_len: usize,
+    ) {
+        let mut c = 0usize;
+        while c + 8 <= c_len {
+            let h = load_f64_8(dst, dst_off + c);
+            let s = load_f32_8_widen(src, src_off + c);
+            store_f64_8(dst, dst_off + c, _mm512_add_pd(h, s));
+            c += 8;
+        }
+        let rem = c_len - c;
+        if (rem & 4) != 0 {
+            let h = load_f64_4(dst, dst_off + c);
+            let s = load_f32_4_widen(src, src_off + c);
+            store_f64_4(dst, dst_off + c, _mm256_add_pd(h, s));
+            c += 4;
+        }
+        if (rem & 2) != 0 {
+            let h = load_f64_2(dst, dst_off + c);
+            let s = load_f32_2_widen(src, src_off + c);
+            store_f64_2(dst, dst_off + c, _mm_add_pd(h, s));
+            c += 2;
+        }
+        if (rem & 1) != 0 {
+            dst[dst_off + c] += f64::from(src[src_off + c]);
+        }
+    }
+
+    /// Returns `true` iff any of the 8 lanes triggers `check_channel_cancellation_f64`.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    fn check_cancel_8(p: __m512d, s: __m512d, d: __m512d) -> bool {
+        let sign_mask = _mm512_set1_pd(-0.0_f64);
+        let pos_inf = _mm512_set1_pd(f64::INFINITY);
+        let ratio = _mm512_set1_pd(CANCELLATION_RATIO_LIMIT);
+        let abs_p = _mm512_andnot_pd(sign_mask, p);
+        let abs_s = _mm512_andnot_pd(sign_mask, s);
+        let abs_d = _mm512_andnot_pd(sign_mask, d);
+        let fin_ok = cmp_pd_mask_512::<_CMP_LT_OQ>(abs_d, pos_inf);
+        let max_mag = max_pd_512(abs_p, abs_s);
+        let ratio_ok = cmp_pd_mask_512::<_CMP_LE_OQ>(max_mag, _mm512_mul_pd(ratio, abs_d));
+        (fin_ok & ratio_ok) != 0xFF
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    pub(super) fn sum_contiguous_f32(
+        ordered: &[f32],
+        len: usize,
+        c_channels: usize,
+        block_size: usize,
+        out_sums: &mut [f64],
+    ) {
+        out_sums[..c_channels].fill(0.0);
+        if len == 0 {
+            return;
+        }
+        let bs = block_size.max(1);
+        let num_blocks = len.div_ceil(bs);
+        let mut local = CacheLineAligned::new([0.0_f64; 32]);
+        for b in 0..num_blocks {
+            let s = b * bs;
+            let e = (s + bs).min(len);
+            let mut c_base = 0usize;
+            while c_base < c_channels {
+                let chunk_c = (c_channels - c_base).min(32);
+                local.value[..chunk_c].fill(0.0);
+                for pos in s..e {
+                    accum_f32_row(
+                        &mut local.value,
+                        0,
+                        ordered,
+                        pos * c_channels + c_base,
+                        chunk_c,
+                    );
+                }
+                accum_f64_row(out_sums, c_base, &local.value, 0, chunk_c);
+                c_base += chunk_c;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    pub(super) fn sum_contiguous_f64(
+        ordered: &[f64],
+        len: usize,
+        c_channels: usize,
+        block_size: usize,
+        out_sums: &mut [f64],
+    ) {
+        out_sums[..c_channels].fill(0.0);
+        if len == 0 {
+            return;
+        }
+        let bs = block_size.max(1);
+        let num_blocks = len.div_ceil(bs);
+        let mut local = CacheLineAligned::new([0.0_f64; 32]);
+        for b in 0..num_blocks {
+            let s = b * bs;
+            let e = (s + bs).min(len);
+            let mut c_base = 0usize;
+            while c_base < c_channels {
+                let chunk_c = (c_channels - c_base).min(32);
+                local.value[..chunk_c].fill(0.0);
+                for pos in s..e {
+                    accum_f64_row(
+                        &mut local.value,
+                        0,
+                        ordered,
+                        pos * c_channels + c_base,
+                        chunk_c,
+                    );
+                }
+                accum_f64_row(out_sums, c_base, &local.value, 0, chunk_c);
+                c_base += chunk_c;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    pub(super) fn sum_indexed_f32(
+        row_channels: &[f32],
+        indices: &[u32],
+        c_channels: usize,
+        block_size: usize,
+        out_sums: &mut [f64],
+    ) {
+        let len = indices.len();
+        out_sums[..c_channels].fill(0.0);
+        if len == 0 {
+            return;
+        }
+        let bs = block_size.max(1);
+        let num_blocks = len.div_ceil(bs);
+        let mut local = CacheLineAligned::new([0.0_f64; 32]);
+        for b in 0..num_blocks {
+            let s = b * bs;
+            let e = (s + bs).min(len);
+            let mut c_base = 0usize;
+            while c_base < c_channels {
+                let chunk_c = (c_channels - c_base).min(32);
+                local.value[..chunk_c].fill(0.0);
+                for &r_u32 in &indices[s..e] {
+                    accum_f32_row(
+                        &mut local.value,
+                        0,
+                        row_channels,
+                        (r_u32 as usize) * c_channels + c_base,
+                        chunk_c,
+                    );
+                }
+                accum_f64_row(out_sums, c_base, &local.value, 0, chunk_c);
+                c_base += chunk_c;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    pub(super) fn sum_indexed_f64(
+        row_channels: &[f64],
+        indices: &[u32],
+        c_channels: usize,
+        block_size: usize,
+        out_sums: &mut [f64],
+    ) {
+        let len = indices.len();
+        out_sums[..c_channels].fill(0.0);
+        if len == 0 {
+            return;
+        }
+        let bs = block_size.max(1);
+        let num_blocks = len.div_ceil(bs);
+        let mut local = CacheLineAligned::new([0.0_f64; 32]);
+        for b in 0..num_blocks {
+            let s = b * bs;
+            let e = (s + bs).min(len);
+            let mut c_base = 0usize;
+            while c_base < c_channels {
+                let chunk_c = (c_channels - c_base).min(32);
+                local.value[..chunk_c].fill(0.0);
+                for &r_u32 in &indices[s..e] {
+                    accum_f64_row(
+                        &mut local.value,
+                        0,
+                        row_channels,
+                        (r_u32 as usize) * c_channels + c_base,
+                        chunk_c,
+                    );
+                }
+                accum_f64_row(out_sums, c_base, &local.value, 0, chunk_c);
+                c_base += chunk_c;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    pub(super) fn reconstruct_mfb(
+        sums: &mut [f64],
+        counts: &mut [u32],
+        nb: usize,
+        mfb: usize,
+        c_channels: usize,
+        node_sums: &[f64],
+        node_count: u32,
+    ) -> SubtractionStatus {
+        let mut other_cnt = 0u64;
+        for (b, &cnt) in counts.iter().enumerate().take(nb) {
+            if b != mfb {
+                other_cnt += u64::from(cnt);
+            }
+        }
+        if other_cnt > u64::from(node_count) {
+            return SubtractionStatus::NeedsRecompute;
+        }
+        let mfb_cnt = node_count - (other_cnt as u32);
+        counts[mfb] = mfb_cnt;
+        let mfb_off = mfb * c_channels;
+        if mfb_cnt == 0 {
+            sums[mfb_off..mfb_off + c_channels].fill(0.0);
+            return SubtractionStatus::Exact;
+        }
+        if other_cnt == 0 {
+            for c in 0..c_channels {
+                let v = node_sums[c];
+                if !v.is_finite() {
+                    return SubtractionStatus::NeedsRecompute;
+                }
+                sums[mfb_off + c] = v;
+            }
+            return SubtractionStatus::Exact;
+        }
+
+        let mut c = 0usize;
+        while c + 8 <= c_channels {
+            let mut acc = _mm512_setzero_pd();
+            for (b, &cnt) in counts.iter().enumerate().take(nb) {
+                if b != mfb && cnt > 0 {
+                    acc = _mm512_add_pd(acc, load_f64_8(sums, b * c_channels + c));
+                }
+            }
+            let p = load_f64_8(node_sums, c);
+            let d = _mm512_sub_pd(p, acc);
+            if check_cancel_8(p, acc, d) {
+                return SubtractionStatus::NeedsRecompute;
+            }
+            store_f64_8(sums, mfb_off + c, d);
+            c += 8;
+        }
+        while c < c_channels {
+            let mut acc = 0.0_f64;
+            for (b, &cnt) in counts.iter().enumerate().take(nb) {
+                if b != mfb && cnt > 0 {
+                    acc += sums[b * c_channels + c];
+                }
+            }
+            let p = node_sums[c];
+            let d = p - acc;
+            if check_channel_cancellation_f64(p, acc, d) {
+                return SubtractionStatus::NeedsRecompute;
+            }
+            sums[mfb_off + c] = d;
+            c += 1;
+        }
+        SubtractionStatus::Exact
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    pub(super) fn merge_in_place(
+        dst_sums: &mut [f64],
+        dst_counts: &mut [u32],
+        src_sums: &[f64],
+        src_counts: &[u32],
+        nb: usize,
+        c_channels: usize,
+    ) -> Result<()> {
+        const CTX: &str = "merge_channel_histograms_in_place";
+        for b in 0..nb {
+            if dst_counts[b].checked_add(src_counts[b]).is_none() {
+                return Err(count_overflow_error(CTX, b, dst_counts[b], src_counts[b]));
+            }
+        }
+        let mut b = 0usize;
+        while b + 16 <= nb {
+            let vd = load_u32_16(dst_counts, b);
+            let vs = load_u32_16(src_counts, b);
+            store_u32_16(dst_counts, b, _mm512_add_epi32(vd, vs));
+            b += 16;
+        }
+        while b < nb {
+            dst_counts[b] += src_counts[b];
+            b += 1;
+        }
+        let total = nb * c_channels;
+        accum_f64_row(dst_sums, 0, src_sums, 0, total);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    pub(super) fn subtract_out_of_place(
+        parent_sums: &[f64],
+        parent_counts: &[u32],
+        built_sums: &[f64],
+        built_counts: &[u32],
+        nb: usize,
+        c_channels: usize,
+        out_sums: &mut [f64],
+        out_counts: &mut [u32],
+    ) -> SubtractionStatus {
+        for b in 0..nb {
+            let Some(dc) = parent_counts[b].checked_sub(built_counts[b]) else {
+                return SubtractionStatus::NeedsRecompute;
+            };
+            out_counts[b] = dc;
+            let off = b * c_channels;
+            if dc == 0 {
+                out_sums[off..off + c_channels].fill(0.0);
+                continue;
+            }
+            let mut c = 0usize;
+            while c + 8 <= c_channels {
+                let p = load_f64_8(parent_sums, off + c);
+                let s = load_f64_8(built_sums, off + c);
+                let d = _mm512_sub_pd(p, s);
+                if check_cancel_8(p, s, d) {
+                    return SubtractionStatus::NeedsRecompute;
+                }
+                store_f64_8(out_sums, off + c, d);
+                c += 8;
+            }
+            while c < c_channels {
+                let p = parent_sums[off + c];
+                let s = built_sums[off + c];
+                let d = p - s;
+                if check_channel_cancellation_f64(p, s, d) {
+                    return SubtractionStatus::NeedsRecompute;
+                }
+                out_sums[off + c] = d;
+                c += 1;
+            }
+        }
+        SubtractionStatus::Exact
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    pub(super) fn subtract_in_place(
+        parent_in_out_sums: &mut [f64],
+        parent_in_out_counts: &mut [u32],
+        built_sums: &[f64],
+        built_counts: &[u32],
+        nb: usize,
+        c_channels: usize,
+    ) -> SubtractionStatus {
+        for b in 0..nb {
+            let Some(dc) = parent_in_out_counts[b].checked_sub(built_counts[b]) else {
+                return SubtractionStatus::NeedsRecompute;
+            };
+            parent_in_out_counts[b] = dc;
+            let off = b * c_channels;
+            if dc == 0 {
+                parent_in_out_sums[off..off + c_channels].fill(0.0);
+                continue;
+            }
+            let mut c = 0usize;
+            while c + 8 <= c_channels {
+                let p = load_f64_8(parent_in_out_sums, off + c);
+                let s = load_f64_8(built_sums, off + c);
+                let d = _mm512_sub_pd(p, s);
+                if check_cancel_8(p, s, d) {
+                    return SubtractionStatus::NeedsRecompute;
+                }
+                store_f64_8(parent_in_out_sums, off + c, d);
+                c += 8;
+            }
+            while c < c_channels {
+                let p = parent_in_out_sums[off + c];
+                let s = built_sums[off + c];
+                let d = p - s;
+                if check_channel_cancellation_f64(p, s, d) {
+                    return SubtractionStatus::NeedsRecompute;
+                }
+                parent_in_out_sums[off + c] = d;
+                c += 1;
+            }
+        }
+        SubtractionStatus::Exact
+    }
+
+    macro_rules! impl_build_col_avx512 {
+        ($contig_fn:ident, $indexed_fn:ident, $bundle_contig_fn:ident, $bundle_indexed_fn:ident, $ty:ty, $accum_fn:ident) => {
+            #[allow(clippy::too_many_arguments)]
+            #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+            pub(super) fn $contig_fn(
+                col: &FeatureColumn,
+                meta: &FeatureColumnMeta,
+                row_range: Range<usize>,
+                ordered: &[$ty],
+                c_channels: usize,
+                node_sums: &[f64],
+                reconstruct_sparse_mfb: bool,
+                out_sums: &mut [f64],
+                out_counts: &mut [u32],
+            ) -> Result<()> {
+                const CTX: &str = "build_channel_column_histogram_contiguous";
+                let nb = usize::from(meta.num_bins);
+                out_sums[..nb * c_channels].fill(0.0);
+                out_counts[..nb].fill(0);
+                let len = row_range.len();
+                if len == 0 {
+                    return Ok(());
+                }
+                let start = row_range.start;
+                let end = row_range.end;
+                let use_tile = should_tile_channels(nb, c_channels, len);
+
+                match col {
+                    FeatureColumn::Trivial { .. } => {
+                        out_counts[0] = len as u32;
+                        if reconstruct_sparse_mfb {
+                            out_sums[..c_channels].copy_from_slice(&node_sums[..c_channels]);
+                        } else {
+                            for pos in 0..len {
+                                $accum_fn(out_sums, 0, ordered, pos * c_channels, c_channels);
+                            }
+                        }
+                    }
+                    FeatureColumn::DenseU4 { packed_bins, .. } => {
+                        if use_tile {
+                            let c_tile = channel_tile_width(nb);
+                            let mut tile =
+                                CacheLineAligned::new([0.0_f64; CHANNEL_HIST_L1D_TILE_F64]);
+                            let mut c_base = 0usize;
+                            while c_base < c_channels {
+                                let c_chunk = (c_channels - c_base).min(c_tile);
+                                tile.value[..nb * c_chunk].fill(0.0);
+                                if c_base == 0 {
+                                    for pos in 0..len {
+                                        let b =
+                                            usize::from(unpack_u4_nibble(packed_bins, start + pos));
+                                        if b >= nb {
+                                            return Err(invalid_bin_error(
+                                                CTX,
+                                                pos,
+                                                b as u16,
+                                                meta.num_bins,
+                                            ));
+                                        }
+                                        out_counts[b] += 1;
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels,
+                                            c_chunk,
+                                        );
+                                    }
+                                } else {
+                                    for pos in 0..len {
+                                        let b =
+                                            usize::from(unpack_u4_nibble(packed_bins, start + pos));
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels + c_base,
+                                            c_chunk,
+                                        );
+                                    }
+                                }
+                                for b in 0..nb {
+                                    out_sums[b * c_channels + c_base
+                                        ..b * c_channels + c_base + c_chunk]
+                                        .copy_from_slice(
+                                            &tile.value[b * c_chunk..(b + 1) * c_chunk],
+                                        );
+                                }
+                                c_base += c_chunk;
+                            }
+                        } else {
+                            for pos in 0..len {
+                                let b = usize::from(unpack_u4_nibble(packed_bins, start + pos));
+                                if b >= nb {
+                                    return Err(invalid_bin_error(
+                                        CTX,
+                                        pos,
+                                        b as u16,
+                                        meta.num_bins,
+                                    ));
+                                }
+                                out_counts[b] += 1;
+                                $accum_fn(
+                                    out_sums,
+                                    b * c_channels,
+                                    ordered,
+                                    pos * c_channels,
+                                    c_channels,
+                                );
+                            }
+                        }
+                    }
+                    FeatureColumn::DenseU8 { bins } => {
+                        let slice = &bins[start..end];
+                        if use_tile {
+                            let c_tile = channel_tile_width(nb);
+                            let mut tile =
+                                CacheLineAligned::new([0.0_f64; CHANNEL_HIST_L1D_TILE_F64]);
+                            let mut c_base = 0usize;
+                            while c_base < c_channels {
+                                let c_chunk = (c_channels - c_base).min(c_tile);
+                                tile.value[..nb * c_chunk].fill(0.0);
+                                if c_base == 0 {
+                                    for (pos, &b_u8) in slice.iter().enumerate() {
+                                        let b = usize::from(b_u8);
+                                        if b >= nb {
+                                            return Err(invalid_bin_error(
+                                                CTX,
+                                                pos,
+                                                u16::from(b_u8),
+                                                meta.num_bins,
+                                            ));
+                                        }
+                                        out_counts[b] += 1;
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels,
+                                            c_chunk,
+                                        );
+                                    }
+                                } else {
+                                    for (pos, &b_u8) in slice.iter().enumerate() {
+                                        let b = usize::from(b_u8);
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels + c_base,
+                                            c_chunk,
+                                        );
+                                    }
+                                }
+                                for b in 0..nb {
+                                    out_sums[b * c_channels + c_base
+                                        ..b * c_channels + c_base + c_chunk]
+                                        .copy_from_slice(
+                                            &tile.value[b * c_chunk..(b + 1) * c_chunk],
+                                        );
+                                }
+                                c_base += c_chunk;
+                            }
+                        } else {
+                            for (pos, &b_u8) in slice.iter().enumerate() {
+                                let b = usize::from(b_u8);
+                                if b >= nb {
+                                    return Err(invalid_bin_error(
+                                        CTX,
+                                        pos,
+                                        u16::from(b_u8),
+                                        meta.num_bins,
+                                    ));
+                                }
+                                out_counts[b] += 1;
+                                $accum_fn(
+                                    out_sums,
+                                    b * c_channels,
+                                    ordered,
+                                    pos * c_channels,
+                                    c_channels,
+                                );
+                            }
+                        }
+                    }
+                    FeatureColumn::DenseU16 { bins } => {
+                        let slice = &bins[start..end];
+                        if use_tile {
+                            let c_tile = channel_tile_width(nb);
+                            let mut tile =
+                                CacheLineAligned::new([0.0_f64; CHANNEL_HIST_L1D_TILE_F64]);
+                            let mut c_base = 0usize;
+                            while c_base < c_channels {
+                                let c_chunk = (c_channels - c_base).min(c_tile);
+                                tile.value[..nb * c_chunk].fill(0.0);
+                                if c_base == 0 {
+                                    for (pos, &b_u16) in slice.iter().enumerate() {
+                                        let b = usize::from(b_u16);
+                                        if b >= nb {
+                                            return Err(invalid_bin_error(
+                                                CTX,
+                                                pos,
+                                                b_u16,
+                                                meta.num_bins,
+                                            ));
+                                        }
+                                        out_counts[b] += 1;
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels,
+                                            c_chunk,
+                                        );
+                                    }
+                                } else {
+                                    for (pos, &b_u16) in slice.iter().enumerate() {
+                                        let b = usize::from(b_u16);
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels + c_base,
+                                            c_chunk,
+                                        );
+                                    }
+                                }
+                                for b in 0..nb {
+                                    out_sums[b * c_channels + c_base
+                                        ..b * c_channels + c_base + c_chunk]
+                                        .copy_from_slice(
+                                            &tile.value[b * c_chunk..(b + 1) * c_chunk],
+                                        );
+                                }
+                                c_base += c_chunk;
+                            }
+                        } else {
+                            for (pos, &b_u16) in slice.iter().enumerate() {
+                                let b = usize::from(b_u16);
+                                if b >= nb {
+                                    return Err(invalid_bin_error(CTX, pos, b_u16, meta.num_bins));
+                                }
+                                out_counts[b] += 1;
+                                $accum_fn(
+                                    out_sums,
+                                    b * c_channels,
+                                    ordered,
+                                    pos * c_channels,
+                                    c_channels,
+                                );
+                            }
+                        }
+                    }
+                    FeatureColumn::SparseU8 {
+                        row_indices,
+                        bins,
+                        most_freq_bin,
+                        ..
+                    } => {
+                        let mfb = usize::from(*most_freq_bin);
+                        if mfb >= nb {
+                            return Err(invalid_bin_error(
+                                CTX,
+                                0,
+                                u16::from(*most_freq_bin),
+                                meta.num_bins,
+                            ));
+                        }
+                        let sp_start = row_indices.partition_point(|&r| (r as usize) < start);
+                        let mut sp = sp_start;
+                        while sp < row_indices.len() {
+                            let r = row_indices[sp] as usize;
+                            if r >= end {
+                                break;
+                            }
+                            let b = usize::from(bins[sp]);
+                            if b >= nb {
+                                return Err(invalid_bin_error(
+                                    CTX,
+                                    r - start,
+                                    b as u16,
+                                    meta.num_bins,
+                                ));
+                            }
+                            out_counts[b] += 1;
+                            $accum_fn(
+                                out_sums,
+                                b * c_channels,
+                                ordered,
+                                (r - start) * c_channels,
+                                c_channels,
+                            );
+                            sp += 1;
+                        }
+                        if reconstruct_sparse_mfb
+                            && reconstruct_mfb(
+                                out_sums, out_counts, nb, mfb, c_channels, node_sums, len as u32,
+                            ) == SubtractionStatus::NeedsRecompute
+                        {
+                            let mfb_off = mfb * c_channels;
+                            out_sums[mfb_off..mfb_off + c_channels].fill(0.0);
+                            out_counts[mfb] = 0;
+                            let mut sp2 = sp_start;
+                            for pos in 0..len {
+                                let r = start + pos;
+                                while sp2 < row_indices.len() && (row_indices[sp2] as usize) < r {
+                                    sp2 += 1;
+                                }
+                                if sp2 < row_indices.len() && (row_indices[sp2] as usize) == r {
+                                    sp2 += 1;
+                                } else {
+                                    out_counts[mfb] += 1;
+                                    $accum_fn(
+                                        out_sums,
+                                        mfb_off,
+                                        ordered,
+                                        pos * c_channels,
+                                        c_channels,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    FeatureColumn::SparseU16 {
+                        row_indices,
+                        bins,
+                        most_freq_bin,
+                        ..
+                    } => {
+                        let mfb = usize::from(*most_freq_bin);
+                        if mfb >= nb {
+                            return Err(invalid_bin_error(CTX, 0, *most_freq_bin, meta.num_bins));
+                        }
+                        let sp_start = row_indices.partition_point(|&r| (r as usize) < start);
+                        let mut sp = sp_start;
+                        while sp < row_indices.len() {
+                            let r = row_indices[sp] as usize;
+                            if r >= end {
+                                break;
+                            }
+                            let b = usize::from(bins[sp]);
+                            if b >= nb {
+                                return Err(invalid_bin_error(
+                                    CTX,
+                                    r - start,
+                                    b as u16,
+                                    meta.num_bins,
+                                ));
+                            }
+                            out_counts[b] += 1;
+                            $accum_fn(
+                                out_sums,
+                                b * c_channels,
+                                ordered,
+                                (r - start) * c_channels,
+                                c_channels,
+                            );
+                            sp += 1;
+                        }
+                        if reconstruct_sparse_mfb
+                            && reconstruct_mfb(
+                                out_sums, out_counts, nb, mfb, c_channels, node_sums, len as u32,
+                            ) == SubtractionStatus::NeedsRecompute
+                        {
+                            let mfb_off = mfb * c_channels;
+                            out_sums[mfb_off..mfb_off + c_channels].fill(0.0);
+                            out_counts[mfb] = 0;
+                            let mut sp2 = sp_start;
+                            for pos in 0..len {
+                                let r = start + pos;
+                                while sp2 < row_indices.len() && (row_indices[sp2] as usize) < r {
+                                    sp2 += 1;
+                                }
+                                if sp2 < row_indices.len() && (row_indices[sp2] as usize) == r {
+                                    sp2 += 1;
+                                } else {
+                                    out_counts[mfb] += 1;
+                                    $accum_fn(
+                                        out_sums,
+                                        mfb_off,
+                                        ordered,
+                                        pos * c_channels,
+                                        c_channels,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+            pub(super) fn $indexed_fn(
+                col: &FeatureColumn,
+                meta: &FeatureColumnMeta,
+                indices: &[u32],
+                indices_sorted: bool,
+                ordered: &[$ty],
+                c_channels: usize,
+                node_sums: &[f64],
+                reconstruct_sparse_mfb: bool,
+                out_sums: &mut [f64],
+                out_counts: &mut [u32],
+            ) -> Result<()> {
+                const CTX: &str = "build_channel_column_histogram_indexed";
+                let nb = usize::from(meta.num_bins);
+                out_sums[..nb * c_channels].fill(0.0);
+                out_counts[..nb].fill(0);
+                let len = indices.len();
+                if len == 0 {
+                    return Ok(());
+                }
+                let num_rows = col.num_rows();
+                let use_tile = should_tile_channels(nb, c_channels, len);
+
+                match col {
+                    FeatureColumn::Trivial { .. } => {
+                        for &r_u32 in indices {
+                            if (r_u32 as usize) >= num_rows {
+                                return Err(oob_row_error(CTX, r_u32, num_rows));
+                            }
+                        }
+                        out_counts[0] = len as u32;
+                        if reconstruct_sparse_mfb {
+                            out_sums[..c_channels].copy_from_slice(&node_sums[..c_channels]);
+                        } else {
+                            for pos in 0..len {
+                                $accum_fn(out_sums, 0, ordered, pos * c_channels, c_channels);
+                            }
+                        }
+                    }
+                    FeatureColumn::DenseU4 { packed_bins, .. } => {
+                        if use_tile {
+                            let c_tile = channel_tile_width(nb);
+                            let mut tile =
+                                CacheLineAligned::new([0.0_f64; CHANNEL_HIST_L1D_TILE_F64]);
+                            let mut c_base = 0usize;
+                            while c_base < c_channels {
+                                let c_chunk = (c_channels - c_base).min(c_tile);
+                                tile.value[..nb * c_chunk].fill(0.0);
+                                if c_base == 0 {
+                                    for (pos, &r_u32) in indices.iter().enumerate() {
+                                        let r = r_u32 as usize;
+                                        if r >= num_rows {
+                                            return Err(oob_row_error(CTX, r_u32, num_rows));
+                                        }
+                                        let b = usize::from(unpack_u4_nibble(packed_bins, r));
+                                        if b >= nb {
+                                            return Err(invalid_bin_error(
+                                                CTX,
+                                                pos,
+                                                b as u16,
+                                                meta.num_bins,
+                                            ));
+                                        }
+                                        out_counts[b] += 1;
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels,
+                                            c_chunk,
+                                        );
+                                    }
+                                } else {
+                                    for (pos, &r_u32) in indices.iter().enumerate() {
+                                        let b = usize::from(unpack_u4_nibble(
+                                            packed_bins,
+                                            r_u32 as usize,
+                                        ));
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels + c_base,
+                                            c_chunk,
+                                        );
+                                    }
+                                }
+                                for b in 0..nb {
+                                    out_sums[b * c_channels + c_base
+                                        ..b * c_channels + c_base + c_chunk]
+                                        .copy_from_slice(
+                                            &tile.value[b * c_chunk..(b + 1) * c_chunk],
+                                        );
+                                }
+                                c_base += c_chunk;
+                            }
+                        } else {
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                let r = r_u32 as usize;
+                                if r >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                let b = usize::from(unpack_u4_nibble(packed_bins, r));
+                                if b >= nb {
+                                    return Err(invalid_bin_error(
+                                        CTX,
+                                        pos,
+                                        b as u16,
+                                        meta.num_bins,
+                                    ));
+                                }
+                                out_counts[b] += 1;
+                                $accum_fn(
+                                    out_sums,
+                                    b * c_channels,
+                                    ordered,
+                                    pos * c_channels,
+                                    c_channels,
+                                );
+                            }
+                        }
+                    }
+                    FeatureColumn::DenseU8 { bins } => {
+                        if use_tile {
+                            let c_tile = channel_tile_width(nb);
+                            let mut tile =
+                                CacheLineAligned::new([0.0_f64; CHANNEL_HIST_L1D_TILE_F64]);
+                            let mut c_base = 0usize;
+                            while c_base < c_channels {
+                                let c_chunk = (c_channels - c_base).min(c_tile);
+                                tile.value[..nb * c_chunk].fill(0.0);
+                                if c_base == 0 {
+                                    for (pos, &r_u32) in indices.iter().enumerate() {
+                                        let r = r_u32 as usize;
+                                        if r >= num_rows {
+                                            return Err(oob_row_error(CTX, r_u32, num_rows));
+                                        }
+                                        let b = usize::from(bins[r]);
+                                        if b >= nb {
+                                            return Err(invalid_bin_error(
+                                                CTX,
+                                                pos,
+                                                b as u16,
+                                                meta.num_bins,
+                                            ));
+                                        }
+                                        out_counts[b] += 1;
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels,
+                                            c_chunk,
+                                        );
+                                    }
+                                } else {
+                                    for (pos, &r_u32) in indices.iter().enumerate() {
+                                        let b = usize::from(bins[r_u32 as usize]);
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels + c_base,
+                                            c_chunk,
+                                        );
+                                    }
+                                }
+                                for b in 0..nb {
+                                    out_sums[b * c_channels + c_base
+                                        ..b * c_channels + c_base + c_chunk]
+                                        .copy_from_slice(
+                                            &tile.value[b * c_chunk..(b + 1) * c_chunk],
+                                        );
+                                }
+                                c_base += c_chunk;
+                            }
+                        } else {
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                let r = r_u32 as usize;
+                                if r >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                let b = usize::from(bins[r]);
+                                if b >= nb {
+                                    return Err(invalid_bin_error(
+                                        CTX,
+                                        pos,
+                                        b as u16,
+                                        meta.num_bins,
+                                    ));
+                                }
+                                out_counts[b] += 1;
+                                $accum_fn(
+                                    out_sums,
+                                    b * c_channels,
+                                    ordered,
+                                    pos * c_channels,
+                                    c_channels,
+                                );
+                            }
+                        }
+                    }
+                    FeatureColumn::DenseU16 { bins } => {
+                        if use_tile {
+                            let c_tile = channel_tile_width(nb);
+                            let mut tile =
+                                CacheLineAligned::new([0.0_f64; CHANNEL_HIST_L1D_TILE_F64]);
+                            let mut c_base = 0usize;
+                            while c_base < c_channels {
+                                let c_chunk = (c_channels - c_base).min(c_tile);
+                                tile.value[..nb * c_chunk].fill(0.0);
+                                if c_base == 0 {
+                                    for (pos, &r_u32) in indices.iter().enumerate() {
+                                        let r = r_u32 as usize;
+                                        if r >= num_rows {
+                                            return Err(oob_row_error(CTX, r_u32, num_rows));
+                                        }
+                                        let b = usize::from(bins[r]);
+                                        if b >= nb {
+                                            return Err(invalid_bin_error(
+                                                CTX,
+                                                pos,
+                                                b as u16,
+                                                meta.num_bins,
+                                            ));
+                                        }
+                                        out_counts[b] += 1;
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels,
+                                            c_chunk,
+                                        );
+                                    }
+                                } else {
+                                    for (pos, &r_u32) in indices.iter().enumerate() {
+                                        let b = usize::from(bins[r_u32 as usize]);
+                                        $accum_fn(
+                                            &mut tile.value,
+                                            b * c_chunk,
+                                            ordered,
+                                            pos * c_channels + c_base,
+                                            c_chunk,
+                                        );
+                                    }
+                                }
+                                for b in 0..nb {
+                                    out_sums[b * c_channels + c_base
+                                        ..b * c_channels + c_base + c_chunk]
+                                        .copy_from_slice(
+                                            &tile.value[b * c_chunk..(b + 1) * c_chunk],
+                                        );
+                                }
+                                c_base += c_chunk;
+                            }
+                        } else {
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                let r = r_u32 as usize;
+                                if r >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                let b = usize::from(bins[r]);
+                                if b >= nb {
+                                    return Err(invalid_bin_error(
+                                        CTX,
+                                        pos,
+                                        b as u16,
+                                        meta.num_bins,
+                                    ));
+                                }
+                                out_counts[b] += 1;
+                                $accum_fn(
+                                    out_sums,
+                                    b * c_channels,
+                                    ordered,
+                                    pos * c_channels,
+                                    c_channels,
+                                );
+                            }
+                        }
+                    }
+                    FeatureColumn::SparseU8 {
+                        row_indices,
+                        bins,
+                        most_freq_bin,
+                        ..
+                    } => {
+                        let mfb = usize::from(*most_freq_bin);
+                        if mfb >= nb {
+                            return Err(invalid_bin_error(
+                                CTX,
+                                0,
+                                u16::from(*most_freq_bin),
+                                meta.num_bins,
+                            ));
+                        }
+                        if indices_sorted {
+                            let first_r = indices[0] as usize;
+                            let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                let r = r_u32 as usize;
+                                if r >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                                    let next = sp + 1;
+                                    if next < row_indices.len() && (row_indices[next] as usize) < r
+                                    {
+                                        sp += row_indices[sp..]
+                                            .partition_point(|&sr| (sr as usize) < r);
+                                    } else {
+                                        sp = next;
+                                    }
+                                }
+                                if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                                    let val = usize::from(bins[sp]);
+                                    if val >= nb {
+                                        return Err(invalid_bin_error(
+                                            CTX,
+                                            pos,
+                                            val as u16,
+                                            meta.num_bins,
+                                        ));
+                                    }
+                                    out_counts[val] += 1;
+                                    $accum_fn(
+                                        out_sums,
+                                        val * c_channels,
+                                        ordered,
+                                        pos * c_channels,
+                                        c_channels,
+                                    );
+                                }
+                            }
+                        } else {
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                if (r_u32 as usize) >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                                    let val = usize::from(bins[sp]);
+                                    if val >= nb {
+                                        return Err(invalid_bin_error(
+                                            CTX,
+                                            pos,
+                                            val as u16,
+                                            meta.num_bins,
+                                        ));
+                                    }
+                                    out_counts[val] += 1;
+                                    $accum_fn(
+                                        out_sums,
+                                        val * c_channels,
+                                        ordered,
+                                        pos * c_channels,
+                                        c_channels,
+                                    );
+                                }
+                            }
+                        }
+                        if reconstruct_sparse_mfb
+                            && reconstruct_mfb(
+                                out_sums, out_counts, nb, mfb, c_channels, node_sums, len as u32,
+                            ) == SubtractionStatus::NeedsRecompute
+                        {
+                            let mfb_off = mfb * c_channels;
+                            out_sums[mfb_off..mfb_off + c_channels].fill(0.0);
+                            out_counts[mfb] = 0;
+                            if indices_sorted {
+                                let first_r = indices[0] as usize;
+                                let mut sp =
+                                    row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                                for (pos, &r_u32) in indices.iter().enumerate() {
+                                    let r = r_u32 as usize;
+                                    if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                                        let next = sp + 1;
+                                        if next < row_indices.len()
+                                            && (row_indices[next] as usize) < r
+                                        {
+                                            sp += row_indices[sp..]
+                                                .partition_point(|&sr| (sr as usize) < r);
+                                        } else {
+                                            sp = next;
+                                        }
+                                    }
+                                    if !(sp < row_indices.len() && (row_indices[sp] as usize) == r)
+                                    {
+                                        out_counts[mfb] += 1;
+                                        $accum_fn(
+                                            out_sums,
+                                            mfb_off,
+                                            ordered,
+                                            pos * c_channels,
+                                            c_channels,
+                                        );
+                                    }
+                                }
+                            } else {
+                                for (pos, &r_u32) in indices.iter().enumerate() {
+                                    if row_indices.binary_search(&r_u32).is_err() {
+                                        out_counts[mfb] += 1;
+                                        $accum_fn(
+                                            out_sums,
+                                            mfb_off,
+                                            ordered,
+                                            pos * c_channels,
+                                            c_channels,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    FeatureColumn::SparseU16 {
+                        row_indices,
+                        bins,
+                        most_freq_bin,
+                        ..
+                    } => {
+                        let mfb = usize::from(*most_freq_bin);
+                        if mfb >= nb {
+                            return Err(invalid_bin_error(CTX, 0, *most_freq_bin, meta.num_bins));
+                        }
+                        if indices_sorted {
+                            let first_r = indices[0] as usize;
+                            let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                let r = r_u32 as usize;
+                                if r >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                                    let next = sp + 1;
+                                    if next < row_indices.len() && (row_indices[next] as usize) < r
+                                    {
+                                        sp += row_indices[sp..]
+                                            .partition_point(|&sr| (sr as usize) < r);
+                                    } else {
+                                        sp = next;
+                                    }
+                                }
+                                if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                                    let val = usize::from(bins[sp]);
+                                    if val >= nb {
+                                        return Err(invalid_bin_error(
+                                            CTX,
+                                            pos,
+                                            val as u16,
+                                            meta.num_bins,
+                                        ));
+                                    }
+                                    out_counts[val] += 1;
+                                    $accum_fn(
+                                        out_sums,
+                                        val * c_channels,
+                                        ordered,
+                                        pos * c_channels,
+                                        c_channels,
+                                    );
+                                }
+                            }
+                        } else {
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                if (r_u32 as usize) >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                                    let val = usize::from(bins[sp]);
+                                    if val >= nb {
+                                        return Err(invalid_bin_error(
+                                            CTX,
+                                            pos,
+                                            val as u16,
+                                            meta.num_bins,
+                                        ));
+                                    }
+                                    out_counts[val] += 1;
+                                    $accum_fn(
+                                        out_sums,
+                                        val * c_channels,
+                                        ordered,
+                                        pos * c_channels,
+                                        c_channels,
+                                    );
+                                }
+                            }
+                        }
+                        if reconstruct_sparse_mfb
+                            && reconstruct_mfb(
+                                out_sums, out_counts, nb, mfb, c_channels, node_sums, len as u32,
+                            ) == SubtractionStatus::NeedsRecompute
+                        {
+                            let mfb_off = mfb * c_channels;
+                            out_sums[mfb_off..mfb_off + c_channels].fill(0.0);
+                            out_counts[mfb] = 0;
+                            if indices_sorted {
+                                let first_r = indices[0] as usize;
+                                let mut sp =
+                                    row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                                for (pos, &r_u32) in indices.iter().enumerate() {
+                                    let r = r_u32 as usize;
+                                    if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                                        let next = sp + 1;
+                                        if next < row_indices.len()
+                                            && (row_indices[next] as usize) < r
+                                        {
+                                            sp += row_indices[sp..]
+                                                .partition_point(|&sr| (sr as usize) < r);
+                                        } else {
+                                            sp = next;
+                                        }
+                                    }
+                                    if !(sp < row_indices.len() && (row_indices[sp] as usize) == r)
+                                    {
+                                        out_counts[mfb] += 1;
+                                        $accum_fn(
+                                            out_sums,
+                                            mfb_off,
+                                            ordered,
+                                            pos * c_channels,
+                                            c_channels,
+                                        );
+                                    }
+                                }
+                            } else {
+                                for (pos, &r_u32) in indices.iter().enumerate() {
+                                    if row_indices.binary_search(&r_u32).is_err() {
+                                        out_counts[mfb] += 1;
+                                        $accum_fn(
+                                            out_sums,
+                                            mfb_off,
+                                            ordered,
+                                            pos * c_channels,
+                                            c_channels,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+            pub(super) fn $bundle_contig_fn(
+                col: &BundledColumn,
+                row_range: Range<usize>,
+                ordered: &[$ty],
+                c_channels: usize,
+                lut: &ChannelEffectiveLut<'_>,
+                slot_len: usize,
+                group_sums: &mut [f64],
+                group_counts: &mut [u32],
+                zero_output: bool,
+            ) -> Result<()> {
+                const CTX: &str = "accum_channel_bundle_raw_contiguous";
+                if zero_output {
+                    group_sums[..slot_len * c_channels].fill(0.0);
+                    group_counts[..slot_len].fill(0);
+                }
+                let len = row_range.len();
+                if len == 0 {
+                    return Ok(());
+                }
+                let start = row_range.start;
+                let end = row_range.end;
+
+                let mut scatter_bb = |bb: usize, pos: usize| -> Result<()> {
+                    let rel_u32 = lut.resolve(CTX, bb)?;
+                    if rel_u32 != INACTIVE_BUNDLE_BIN_SLOT {
+                        let rel = rel_u32 as usize;
+                        if rel >= slot_len {
+                            return Err(ArborError::InvalidData {
+                                context: CTX,
+                                reason: format!(
+                                    "bundle lut slot {rel} out of bounds for slot_len={slot_len}"
+                                ),
+                            });
+                        }
+                        group_counts[rel] += 1;
+                        $accum_fn(
+                            group_sums,
+                            rel * c_channels,
+                            ordered,
+                            pos * c_channels,
+                            c_channels,
+                        );
+                    }
+                    Ok(())
+                };
+
+                match col {
+                    BundledColumn::DenseU8 { bins } => {
+                        for (pos, &bb) in bins[start..end].iter().enumerate() {
+                            scatter_bb(usize::from(bb), pos)?;
+                        }
+                    }
+                    BundledColumn::DenseU16 { bins } => {
+                        for (pos, &bb) in bins[start..end].iter().enumerate() {
+                            scatter_bb(usize::from(bb), pos)?;
+                        }
+                    }
+                    BundledColumn::SparseU8 {
+                        row_indices, bins, ..
+                    } => {
+                        let mut sp = row_indices.partition_point(|&r| (r as usize) < start);
+                        while sp < row_indices.len() {
+                            let r = row_indices[sp] as usize;
+                            if r >= end {
+                                break;
+                            }
+                            scatter_bb(usize::from(bins[sp]), r - start)?;
+                            sp += 1;
+                        }
+                    }
+                    BundledColumn::SparseU16 {
+                        row_indices, bins, ..
+                    } => {
+                        let mut sp = row_indices.partition_point(|&r| (r as usize) < start);
+                        while sp < row_indices.len() {
+                            let r = row_indices[sp] as usize;
+                            if r >= end {
+                                break;
+                            }
+                            scatter_bb(usize::from(bins[sp]), r - start)?;
+                            sp += 1;
+                        }
+                    }
+                }
+                Ok(())
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+            pub(super) fn $bundle_indexed_fn(
+                col: &BundledColumn,
+                indices: &[u32],
+                indices_sorted: bool,
+                ordered: &[$ty],
+                c_channels: usize,
+                lut: &ChannelEffectiveLut<'_>,
+                slot_len: usize,
+                group_sums: &mut [f64],
+                group_counts: &mut [u32],
+                zero_output: bool,
+            ) -> Result<()> {
+                const CTX: &str = "accum_channel_bundle_raw_indexed";
+                if zero_output {
+                    group_sums[..slot_len * c_channels].fill(0.0);
+                    group_counts[..slot_len].fill(0);
+                }
+                if indices.is_empty() {
+                    return Ok(());
+                }
+                let num_rows = col.num_rows();
+
+                let mut scatter_bb = |bb: usize, pos: usize| -> Result<()> {
+                    let rel_u32 = lut.resolve(CTX, bb)?;
+                    if rel_u32 != INACTIVE_BUNDLE_BIN_SLOT {
+                        let rel = rel_u32 as usize;
+                        if rel >= slot_len {
+                            return Err(ArborError::InvalidData {
+                                context: CTX,
+                                reason: format!(
+                                    "bundle lut slot {rel} out of bounds for slot_len={slot_len}"
+                                ),
+                            });
+                        }
+                        group_counts[rel] += 1;
+                        $accum_fn(
+                            group_sums,
+                            rel * c_channels,
+                            ordered,
+                            pos * c_channels,
+                            c_channels,
+                        );
+                    }
+                    Ok(())
+                };
+
+                match col {
+                    BundledColumn::DenseU8 { bins } => {
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            let r = r_u32 as usize;
+                            if r >= num_rows {
+                                return Err(oob_row_error(CTX, r_u32, num_rows));
+                            }
+                            scatter_bb(usize::from(bins[r]), pos)?;
+                        }
+                    }
+                    BundledColumn::DenseU16 { bins } => {
+                        for (pos, &r_u32) in indices.iter().enumerate() {
+                            let r = r_u32 as usize;
+                            if r >= num_rows {
+                                return Err(oob_row_error(CTX, r_u32, num_rows));
+                            }
+                            scatter_bb(usize::from(bins[r]), pos)?;
+                        }
+                    }
+                    BundledColumn::SparseU8 {
+                        row_indices, bins, ..
+                    } => {
+                        if indices_sorted {
+                            let first_r = indices[0] as usize;
+                            let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                let r = r_u32 as usize;
+                                if r >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                                    let next = sp + 1;
+                                    if next < row_indices.len() && (row_indices[next] as usize) < r
+                                    {
+                                        sp += row_indices[sp..]
+                                            .partition_point(|&sr| (sr as usize) < r);
+                                    } else {
+                                        sp = next;
+                                    }
+                                }
+                                if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                                    scatter_bb(usize::from(bins[sp]), pos)?;
+                                }
+                            }
+                        } else {
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                if (r_u32 as usize) >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                                    scatter_bb(usize::from(bins[sp]), pos)?;
+                                }
+                            }
+                        }
+                    }
+                    BundledColumn::SparseU16 {
+                        row_indices, bins, ..
+                    } => {
+                        if indices_sorted {
+                            let first_r = indices[0] as usize;
+                            let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                let r = r_u32 as usize;
+                                if r >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                                    let next = sp + 1;
+                                    if next < row_indices.len() && (row_indices[next] as usize) < r
+                                    {
+                                        sp += row_indices[sp..]
+                                            .partition_point(|&sr| (sr as usize) < r);
+                                    } else {
+                                        sp = next;
+                                    }
+                                }
+                                if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                                    scatter_bb(usize::from(bins[sp]), pos)?;
+                                }
+                            }
+                        } else {
+                            for (pos, &r_u32) in indices.iter().enumerate() {
+                                if (r_u32 as usize) >= num_rows {
+                                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                                }
+                                if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                                    scatter_bb(usize::from(bins[sp]), pos)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+        };
+    }
+
+    impl_build_col_avx512!(
+        build_col_contig_f32,
+        build_col_indexed_f32,
+        accum_bundle_contig_f32,
+        accum_bundle_indexed_f32,
+        f32,
+        accum_f32_row
+    );
+    impl_build_col_avx512!(
+        build_col_contig_f64,
+        build_col_indexed_f64,
+        accum_bundle_contig_f64,
+        accum_bundle_indexed_f64,
+        f64,
+        accum_f64_row
+    );
+
+    // ---- AVX-512 27B Sufficient-Statistic Kernels (0-ULP 8-Lane Non-FMA) ----
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    fn reduce_8_f64(z: __m512d) -> f64 {
+        let lo = _mm512_castpd512_pd256(z);
+        let hi = _mm512_extractf64x4_pd::<1>(z);
+        let s4 = _mm256_add_pd(lo, hi);
+        let s2 = _mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd::<1>(s4));
+        let s1 = _mm_add_sd(s2, _mm_unpackhi_pd(s2, s2));
+        _mm_cvtsd_f64(s1)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    #[allow(unsafe_code)]
+    fn gather_8_f64(values: &[f64], rows: &[u32], base: usize) -> __m512d {
+        #[cfg(not(miri))]
+        {
+            if values.len() <= (i32::MAX as usize) + 1 {
+                let idx = load_u32_8(rows, base);
+                let ptr = values.as_ptr();
+                // SAFETY: Caller pre-validated every lane in `rows[base..base + 8]` is `< values.len()`
+                // and `values.len() <= i32::MAX as usize + 1`, so every lane is a non-negative `i32`
+                // index strictly within `values`'s live provenance.
+                return unsafe { _mm512_i32gather_pd::<8>(idx, ptr) };
+            }
+        }
+        let tmp = [
+            values[rows[base] as usize],
+            values[rows[base + 1] as usize],
+            values[rows[base + 2] as usize],
+            values[rows[base + 3] as usize],
+            values[rows[base + 4] as usize],
+            values[rows[base + 5] as usize],
+            values[rows[base + 6] as usize],
+            values[rows[base + 7] as usize],
+        ];
+        load_f64_8(&tmp, 0)
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    pub(super) fn accumulate_indexed_sums_f64(
+        rows: &[u32],
+        values: &[f64],
+        weights: Option<&[f64]>,
+    ) -> (f64, f64) {
+        let m = rows.len();
+        let main_end = m & !7;
+        if let Some(w) = weights {
+            let mut acc_w = _mm512_setzero_pd();
+            let mut acc_wy = _mm512_setzero_pd();
+            let mut base = 0usize;
+            while base < main_end {
+                let vw = gather_8_f64(w, rows, base);
+                let vy = gather_8_f64(values, rows, base);
+                let vp = _mm512_mul_pd(vw, vy);
+                acc_w = _mm512_add_pd(acc_w, vw);
+                acc_wy = _mm512_add_pd(acc_wy, vp);
+                base += 8;
+            }
+            let mut sum_w = reduce_8_f64(acc_w);
+            let mut sum_wy = reduce_8_f64(acc_wy);
+            for &r_u32 in &rows[main_end..m] {
+                let r = r_u32 as usize;
+                let wi = w[r];
+                sum_w += wi;
+                sum_wy += wi * values[r];
+            }
+            (sum_w, sum_wy)
+        } else {
+            let mut acc_wy = _mm512_setzero_pd();
+            let mut base = 0usize;
+            while base < main_end {
+                let vy = gather_8_f64(values, rows, base);
+                acc_wy = _mm512_add_pd(acc_wy, vy);
+                base += 8;
+            }
+            let mut sum_wy = reduce_8_f64(acc_wy);
+            for &r_u32 in &rows[main_end..m] {
+                sum_wy += values[r_u32 as usize];
+            }
+            (f64::from(m as u32), sum_wy)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    pub(super) fn accumulate_split_stats_f64(
+        rows: &[u32],
+        values: &[f64],
+        weights: Option<&[f64]>,
+        column: PartitionColumn<'_>,
+        decision: SplitDecision<'_>,
+        lut: &[u64; 4],
+        part_backend: ResolvedPartitionBackend,
+    ) -> Result<SplitSufficientStatsF64> {
+        let m = rows.len();
+        let num_rows = column.num_rows();
+        let mut left_count = 0u32;
+        let mut l_wy = _mm512_setzero_pd();
+        let mut r_wy = _mm512_setzero_pd();
+        let mut l_w = _mm512_setzero_pd();
+        let mut r_w = _mm512_setzero_pd();
+        let mut tail_left_bits = [0u64; 8];
+        let mut tail_offset_in_block = 0usize;
+        let mut tail_rows: &[u32] = &[];
+
+        for chunk in rows.chunks(DECISION_BLOCK_ROWS) {
+            let (left_bits, block_left_u16) =
+                eval_block_dispatch(chunk, column, decision, lut, part_backend)
+                    .map_err(|e| e.into_arbor_error(num_rows))?;
+            left_count += u32::from(block_left_u16);
+
+            let chunk_main = chunk.len() & !7;
+            let steps = chunk_main >> 3;
+            if let Some(w) = weights {
+                for step in 0..steps {
+                    let k_left = ((left_bits[step >> 3] >> ((step & 7) << 3)) & 0xFF) as __mmask8;
+                    let k_right = !k_left;
+                    let base = step << 3;
+                    let vw = gather_8_f64(w, chunk, base);
+                    let vy = gather_8_f64(values, chunk, base);
+                    let vp = _mm512_mul_pd(vw, vy);
+                    l_w = mask_add_pd_512(l_w, k_left, vw);
+                    r_w = mask_add_pd_512(r_w, k_right, vw);
+                    l_wy = mask_add_pd_512(l_wy, k_left, vp);
+                    r_wy = mask_add_pd_512(r_wy, k_right, vp);
+                }
+            } else {
+                for step in 0..steps {
+                    let k_left = ((left_bits[step >> 3] >> ((step & 7) << 3)) & 0xFF) as __mmask8;
+                    let k_right = !k_left;
+                    let base = step << 3;
+                    let vy = gather_8_f64(values, chunk, base);
+                    l_wy = mask_add_pd_512(l_wy, k_left, vy);
+                    r_wy = mask_add_pd_512(r_wy, k_right, vy);
+                }
+            }
+            if chunk_main < chunk.len() {
+                tail_left_bits = left_bits;
+                tail_offset_in_block = chunk_main;
+                tail_rows = &chunk[chunk_main..];
+            }
+        }
+
+        let mut l_sum_wy = reduce_8_f64(l_wy);
+        let mut r_sum_wy = reduce_8_f64(r_wy);
+        let right_count = (m as u32) - left_count;
+        let (mut l_sum_w, mut r_sum_w) = if weights.is_some() {
+            (reduce_8_f64(l_w), reduce_8_f64(r_w))
+        } else {
+            (f64::from(left_count), f64::from(right_count))
+        };
+
+        if let Some(w) = weights {
+            for (i, &r_u32) in tail_rows.iter().enumerate() {
+                let bit_pos = tail_offset_in_block + i;
+                let go_left = ((tail_left_bits[bit_pos >> 6] >> (bit_pos & 63)) & 1) != 0;
+                let r = r_u32 as usize;
+                let wi = w[r];
+                let prod = wi * values[r];
+                if go_left {
+                    l_sum_w += wi;
+                    l_sum_wy += prod;
+                } else {
+                    r_sum_w += wi;
+                    r_sum_wy += prod;
+                }
+            }
+        } else {
+            for (i, &r_u32) in tail_rows.iter().enumerate() {
+                let bit_pos = tail_offset_in_block + i;
+                let go_left = ((tail_left_bits[bit_pos >> 6] >> (bit_pos & 63)) & 1) != 0;
+                let v = values[r_u32 as usize];
+                if go_left {
+                    l_sum_wy += v;
+                } else {
+                    r_sum_wy += v;
+                }
+            }
+        }
+
+        Ok(SplitSufficientStatsF64 {
+            left_count,
+            left_sum_w: l_sum_w,
+            left_sum_wy: l_sum_wy,
+            right_count,
+            right_sum_w: r_sum_w,
+            right_sum_wy: r_sum_wy,
+        })
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+    pub(super) fn accumulate_leaf_stats_by_id_f64(
+        leaf_ids: &[u32],
+        values: &[f64],
+        weights: Option<&[f64]>,
+        num_leaves: usize,
+        out_counts: &mut [u32],
+        out_sum_w: &mut [f64],
+        out_sum_wy: &mut [f64],
+    ) {
+        out_counts[..num_leaves].fill(0);
+        out_sum_w[..num_leaves].fill(0.0);
+        out_sum_wy[..num_leaves].fill(0.0);
+        let m = leaf_ids.len();
+        if m == 0 {
+            return;
+        }
+        if let Some(w) = weights {
+            let mut wy_tile = CacheLineAligned::new([0.0_f64; LEAF_STATS_TILE_LEN]);
+            let mut base = 0usize;
+            while base < m {
+                let tile_len = (m - base).min(LEAF_STATS_TILE_LEN);
+                let mut k = 0usize;
+                while k + 8 <= tile_len {
+                    let vw = load_f64_8(w, base + k);
+                    let vy = load_f64_8(values, base + k);
+                    store_f64_8(&mut wy_tile.value, k, _mm512_mul_pd(vw, vy));
+                    k += 8;
+                }
+                while k < tile_len {
+                    wy_tile.value[k] = w[base + k] * values[base + k];
+                    k += 1;
+                }
+                for j in 0..tile_len {
+                    let lid = leaf_ids[base + j] as usize;
+                    out_counts[lid] += 1;
+                    out_sum_w[lid] += w[base + j];
+                    out_sum_wy[lid] += wy_tile.value[j];
+                }
+                base += tile_len;
+            }
+        } else {
+            for i in 0..m {
+                let lid = leaf_ids[i] as usize;
+                out_counts[lid] += 1;
+                out_sum_wy[lid] += values[i];
+            }
+            #[cfg(not(miri))]
+            {
+                let mut l = 0usize;
+                while l + 8 <= num_leaves {
+                    let vc = load_u32_8(out_counts, l);
+                    store_f64_8(out_sum_w, l, _mm512_cvtepu32_pd(vc));
+                    l += 8;
+                }
+                while l < num_leaves {
+                    out_sum_w[l] = f64::from(out_counts[l]);
+                    l += 1;
+                }
+            }
+            #[cfg(miri)]
+            {
+                for l in 0..num_leaves {
+                    out_sum_w[l] = f64::from(out_counts[l]);
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Public Safe Zero-Allocation L0 APIs: General C-Channel Histograms & 27B Stats
+// ============================================================================
+
+/// Transposes channel-major `channel_major[c * n_rows + row]` into row-major interleaved
+/// `out_row_major[row * c_channels + c]`.
+pub fn pack_channel_values_interleaved<S: ChannelSample>(
+    channel_major: &[S],
+    n_rows: usize,
+    c_channels: usize,
+    out_row_major: &mut [S],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "pack_channel_values_interleaved";
+    let _resolved = backend.resolve()?;
+    validate_c_channels(c_channels)?;
+    let expected = checked_mul_len(CTX, n_rows, c_channels)?;
+    if channel_major.len() != expected {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected,
+            actual: channel_major.len(),
+        });
+    }
+    if out_row_major.len() != expected {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected,
+            actual: out_row_major.len(),
+        });
+    }
+    if n_rows == 0 {
+        return Ok(());
+    }
+    pack_channel_values_interleaved_scalar(channel_major, n_rows, c_channels, out_row_major);
+    Ok(())
+}
+
+/// Gathers `row_channels[indices[pos] * c_channels .. + c_channels]` into
+/// `out_ordered[pos * c_channels .. + c_channels]` with zero heap allocations.
+pub fn gather_channel_values_indexed<S: ChannelSample>(
+    row_channels: &[S],
+    indices: &[u32],
+    c_channels: usize,
+    out_ordered: &mut [S],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "gather_channel_values_indexed";
+    let _resolved = backend.resolve()?;
+    validate_c_channels(c_channels)?;
+    if !row_channels.len().is_multiple_of(c_channels) {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "row_channels length ({}) is not a multiple of c_channels ({c_channels})",
+                row_channels.len()
+            ),
+        });
+    }
+    let num_rows = row_channels.len() / c_channels;
+    let expected_out = checked_mul_len(CTX, indices.len(), c_channels)?;
+    if out_ordered.len() < expected_out {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: expected_out,
+            actual: out_ordered.len(),
+        });
+    }
+    for &r_u32 in indices {
+        if (r_u32 as usize) >= num_rows {
+            return Err(oob_row_error(CTX, r_u32, num_rows));
+        }
+    }
+    if indices.is_empty() {
+        return Ok(());
+    }
+    gather_channel_values_indexed_scalar(
+        row_channels,
+        indices,
+        c_channels,
+        &mut out_ordered[..expected_out],
+    );
+    Ok(())
+}
+
+/// Fixed-block (`block_size >= 1`) deterministic `C`-channel `f64` reduction over contiguous
+/// `ordered_channels[0..len * c_channels]` (`0`-ULP `Scalar == Avx2 == Avx512`).
+pub fn sum_channel_values_contiguous<S: ChannelSample>(
+    ordered_channels: &[S],
+    len: usize,
+    c_channels: usize,
+    block_size: usize,
+    out_sums: &mut [f64],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "sum_channel_values_contiguous";
+    let resolved = backend.resolve()?;
+    validate_c_channels(c_channels)?;
+    validate_block_size(block_size)?;
+    let expected = checked_mul_len(CTX, len, c_channels)?;
+    if ordered_channels.len() < expected {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected,
+            actual: ordered_channels.len(),
+        });
+    }
+    if out_sums.len() < c_channels {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: c_channels,
+            actual: out_sums.len(),
+        });
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if matches!(resolved, KernelBackend::Avx2 | KernelBackend::Avx512) {
+        if let Some(src) = as_f32_slice(&ordered_channels[..expected]) {
+            match resolved {
+                KernelBackend::Avx512 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx512f+avx512dq+avx512vl on x86_64 was verified
+                    // by `KernelBackend::resolve` immediately prior to this call.
+                    unsafe {
+                        channel_simd_avx512::sum_contiguous_f32(
+                            src, len, c_channels, block_size, out_sums,
+                        );
+                    }
+                }
+                KernelBackend::Avx2 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx2 on x86_64 was verified by
+                    // `KernelBackend::resolve` immediately prior to this call.
+                    unsafe {
+                        channel_simd_avx2::sum_contiguous_f32(
+                            src, len, c_channels, block_size, out_sums,
+                        );
+                    }
+                }
+                _ => unreachable!(),
+            }
+            return Ok(());
+        }
+        if let Some(src) = as_f64_slice(&ordered_channels[..expected]) {
+            match resolved {
+                KernelBackend::Avx512 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx512f+avx512dq+avx512vl on x86_64 was verified
+                    // by `KernelBackend::resolve` immediately prior to this call.
+                    unsafe {
+                        channel_simd_avx512::sum_contiguous_f64(
+                            src, len, c_channels, block_size, out_sums,
+                        );
+                    }
+                }
+                KernelBackend::Avx2 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx2 on x86_64 was verified by
+                    // `KernelBackend::resolve` immediately prior to this call.
+                    unsafe {
+                        channel_simd_avx2::sum_contiguous_f64(
+                            src, len, c_channels, block_size, out_sums,
+                        );
+                    }
+                }
+                _ => unreachable!(),
+            }
+            return Ok(());
+        }
+    }
+
+    let _ = resolved;
+    sum_channel_values_contiguous_scalar(
+        &ordered_channels[..expected],
+        len,
+        c_channels,
+        block_size,
+        out_sums,
+    );
+    Ok(())
+}
+
+/// Fixed-block (`block_size >= 1`) deterministic `C`-channel `f64` reduction over `indices` into
+/// `row_channels` (`0`-ULP `Scalar == Avx2 == Avx512`).
+pub fn sum_channel_values_indexed<S: ChannelSample>(
+    row_channels: &[S],
+    indices: &[u32],
+    c_channels: usize,
+    block_size: usize,
+    out_sums: &mut [f64],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "sum_channel_values_indexed";
+    let resolved = backend.resolve()?;
+    validate_c_channels(c_channels)?;
+    validate_block_size(block_size)?;
+    if !row_channels.len().is_multiple_of(c_channels) {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "row_channels length ({}) is not a multiple of c_channels ({c_channels})",
+                row_channels.len()
+            ),
+        });
+    }
+    if out_sums.len() < c_channels {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: c_channels,
+            actual: out_sums.len(),
+        });
+    }
+    let num_rows = row_channels.len() / c_channels;
+    for &r_u32 in indices {
+        if (r_u32 as usize) >= num_rows {
+            return Err(oob_row_error(CTX, r_u32, num_rows));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if matches!(resolved, KernelBackend::Avx2 | KernelBackend::Avx512) {
+        if let Some(src) = as_f32_slice(row_channels) {
+            match resolved {
+                KernelBackend::Avx512 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx512f+avx512dq+avx512vl on x86_64 was verified
+                    // by `KernelBackend::resolve` immediately prior to this call.
+                    unsafe {
+                        channel_simd_avx512::sum_indexed_f32(
+                            src, indices, c_channels, block_size, out_sums,
+                        );
+                    }
+                }
+                KernelBackend::Avx2 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx2 on x86_64 was verified by
+                    // `KernelBackend::resolve` immediately prior to this call.
+                    unsafe {
+                        channel_simd_avx2::sum_indexed_f32(
+                            src, indices, c_channels, block_size, out_sums,
+                        );
+                    }
+                }
+                _ => unreachable!(),
+            }
+            return Ok(());
+        }
+        if let Some(src) = as_f64_slice(row_channels) {
+            match resolved {
+                KernelBackend::Avx512 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx512f+avx512dq+avx512vl on x86_64 was verified
+                    // by `KernelBackend::resolve` immediately prior to this call.
+                    unsafe {
+                        channel_simd_avx512::sum_indexed_f64(
+                            src, indices, c_channels, block_size, out_sums,
+                        );
+                    }
+                }
+                KernelBackend::Avx2 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx2 on x86_64 was verified by
+                    // `KernelBackend::resolve` immediately prior to this call.
+                    unsafe {
+                        channel_simd_avx2::sum_indexed_f64(
+                            src, indices, c_channels, block_size, out_sums,
+                        );
+                    }
+                }
+                _ => unreachable!(),
+            }
+            return Ok(());
+        }
+    }
+
+    let _ = resolved;
+    sum_channel_values_indexed_scalar(row_channels, indices, c_channels, block_size, out_sums);
+    Ok(())
+}
+
+/// Reconstructs `most_freq_bin` across `num_bins` bins and `c_channels` channels from
+/// `node_sums[0..c_channels]` and `node_count`, returning [`SubtractionStatus::NeedsRecompute`]
+/// on count underflow or `2^20` magnitude cancellation on ANY channel `c`.
+#[allow(clippy::too_many_arguments)]
+pub fn reconstruct_channel_most_freq_bin(
+    sums: &mut [f64],
+    counts: &mut [u32],
+    num_bins: usize,
+    most_freq_bin: usize,
+    c_channels: usize,
+    node_sums: &[f64],
+    node_count: u32,
+    backend: KernelBackend,
+) -> Result<SubtractionStatus> {
+    const CTX: &str = "reconstruct_channel_most_freq_bin";
+    let resolved = backend.resolve()?;
+    validate_c_channels(c_channels)?;
+    if num_bins == 0 || most_freq_bin >= num_bins {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "most_freq_bin ({most_freq_bin}) out of bounds for num_bins={num_bins}"
+            ),
+        });
+    }
+    let expected_sums = checked_mul_len(CTX, num_bins, c_channels)?;
+    if sums.len() < expected_sums {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: expected_sums,
+            actual: sums.len(),
+        });
+    }
+    if counts.len() < num_bins {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: num_bins,
+            actual: counts.len(),
+        });
+    }
+    if node_sums.len() < c_channels {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: c_channels,
+            actual: node_sums.len(),
+        });
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    match resolved {
+        KernelBackend::Avx512 => {
+            #[allow(unsafe_code)]
+            // SAFETY: Runtime support for avx512f+avx512dq+avx512vl on x86_64 was verified
+            // by `KernelBackend::resolve` immediately prior to this call.
+            return Ok(unsafe {
+                channel_simd_avx512::reconstruct_mfb(
+                    sums,
+                    counts,
+                    num_bins,
+                    most_freq_bin,
+                    c_channels,
+                    node_sums,
+                    node_count,
+                )
+            });
+        }
+        KernelBackend::Avx2 => {
+            #[allow(unsafe_code)]
+            // SAFETY: Runtime support for avx2 on x86_64 was verified by
+            // `KernelBackend::resolve` immediately prior to this call.
+            return Ok(unsafe {
+                channel_simd_avx2::reconstruct_mfb(
+                    sums,
+                    counts,
+                    num_bins,
+                    most_freq_bin,
+                    c_channels,
+                    node_sums,
+                    node_count,
+                )
+            });
+        }
+        _ => {}
+    }
+
+    let _ = resolved;
+    Ok(reconstruct_channel_most_freq_bin_scalar(
+        sums,
+        counts,
+        num_bins,
+        most_freq_bin,
+        c_channels,
+        node_sums,
+        node_count,
+    ))
+}
+
+/// Builds a general `C`-channel `f64` histogram over contiguous `row_range` for any
+/// [`FeatureColumn`] variant (`Trivial`, `DenseU4`, `DenseU8`, `DenseU16`, `SparseU8`,
+/// `SparseU16`) with L1d stack-tiled channel blocking and `2^20`-guarded sparse MFB fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn build_channel_column_histogram_contiguous<S: ChannelSample>(
+    col: &FeatureColumn,
+    meta: &FeatureColumnMeta,
+    row_range: Range<usize>,
+    ordered_channels: &[S],
+    c_channels: usize,
+    node_sums: &[f64],
+    reconstruct_sparse_mfb: bool,
+    out_sums: &mut [f64],
+    out_counts: &mut [u32],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "build_channel_column_histogram_contiguous";
+    let resolved = backend.resolve()?;
+    validate_c_channels(c_channels)?;
+    meta.validate()?;
+    let nb = usize::from(meta.num_bins);
+    let num_rows = col.num_rows();
+    if row_range.start > row_range.end || row_range.end > num_rows {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "row_range {}..{} out of bounds for num_rows={num_rows}",
+                row_range.start, row_range.end
+            ),
+        });
+    }
+    if u32::try_from(row_range.len()).is_err() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("row_range len {} exceeds u32::MAX", row_range.len()),
+        });
+    }
+    if let FeatureColumn::DenseU4 { packed_bins, .. } = col {
+        validate_u4_column(CTX, packed_bins, num_rows, nb)?;
+    }
+    let expected_in = checked_mul_len(CTX, row_range.len(), c_channels)?;
+    if ordered_channels.len() < expected_in {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: expected_in,
+            actual: ordered_channels.len(),
+        });
+    }
+    let expected_out = checked_mul_len(CTX, nb, c_channels)?;
+    if out_sums.len() < expected_out {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: expected_out,
+            actual: out_sums.len(),
+        });
+    }
+    if out_counts.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_counts.len(),
+        });
+    }
+    if reconstruct_sparse_mfb && node_sums.len() < c_channels {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: c_channels,
+            actual: node_sums.len(),
+        });
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if matches!(resolved, KernelBackend::Avx2 | KernelBackend::Avx512) {
+        if let Some(src) = as_f32_slice(&ordered_channels[..expected_in]) {
+            return match resolved {
+                KernelBackend::Avx512 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx512f+avx512dq+avx512vl on x86_64 was verified
+                    // by `KernelBackend::resolve` immediately prior to this call.
+                    unsafe {
+                        channel_simd_avx512::build_col_contig_f32(
+                            col,
+                            meta,
+                            row_range,
+                            src,
+                            c_channels,
+                            node_sums,
+                            reconstruct_sparse_mfb,
+                            out_sums,
+                            out_counts,
+                        )
+                    }
+                }
+                KernelBackend::Avx2 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx2 on x86_64 was verified by
+                    // `KernelBackend::resolve` immediately prior to this call.
+                    unsafe {
+                        channel_simd_avx2::build_col_contig_f32(
+                            col,
+                            meta,
+                            row_range,
+                            src,
+                            c_channels,
+                            node_sums,
+                            reconstruct_sparse_mfb,
+                            out_sums,
+                            out_counts,
+                        )
+                    }
+                }
+                _ => unreachable!(),
+            };
+        }
+        if let Some(src) = as_f64_slice(&ordered_channels[..expected_in]) {
+            return match resolved {
+                KernelBackend::Avx512 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx512f+avx512dq+avx512vl on x86_64 was verified
+                    // by `KernelBackend::resolve` immediately prior to this call.
+                    unsafe {
+                        channel_simd_avx512::build_col_contig_f64(
+                            col,
+                            meta,
+                            row_range,
+                            src,
+                            c_channels,
+                            node_sums,
+                            reconstruct_sparse_mfb,
+                            out_sums,
+                            out_counts,
+                        )
+                    }
+                }
+                KernelBackend::Avx2 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx2 on x86_64 was verified by
+                    // `KernelBackend::resolve` immediately prior to this call.
+                    unsafe {
+                        channel_simd_avx2::build_col_contig_f64(
+                            col,
+                            meta,
+                            row_range,
+                            src,
+                            c_channels,
+                            node_sums,
+                            reconstruct_sparse_mfb,
+                            out_sums,
+                            out_counts,
+                        )
+                    }
+                }
+                _ => unreachable!(),
+            };
+        }
+    }
+
+    let _ = resolved;
+    build_channel_column_histogram_contiguous_scalar(
+        col,
+        meta,
+        row_range,
+        &ordered_channels[..expected_in],
+        c_channels,
+        node_sums,
+        reconstruct_sparse_mfb,
+        out_sums,
+        out_counts,
+    )
+}
+
+/// Indexed counterpart of [`build_channel_column_histogram_contiguous`] over `indices`
+/// (supporting non-decreasing bootstrap duplicate rows when `indices_sorted == true`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_channel_column_histogram_indexed<S: ChannelSample>(
+    col: &FeatureColumn,
+    meta: &FeatureColumnMeta,
+    indices: &[u32],
+    indices_sorted: bool,
+    ordered_channels: &[S],
+    c_channels: usize,
+    node_sums: &[f64],
+    reconstruct_sparse_mfb: bool,
+    out_sums: &mut [f64],
+    out_counts: &mut [u32],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "build_channel_column_histogram_indexed";
+    let resolved = backend.resolve()?;
+    validate_c_channels(c_channels)?;
+    meta.validate()?;
+    let nb = usize::from(meta.num_bins);
+    let num_rows = col.num_rows();
+    if u32::try_from(indices.len()).is_err() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("indices len {} exceeds u32::MAX", indices.len()),
+        });
+    }
+    if let FeatureColumn::DenseU4 { packed_bins, .. } = col {
+        validate_u4_column(CTX, packed_bins, num_rows, nb)?;
+    }
+    let expected_in = checked_mul_len(CTX, indices.len(), c_channels)?;
+    if ordered_channels.len() < expected_in {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: expected_in,
+            actual: ordered_channels.len(),
+        });
+    }
+    let expected_out = checked_mul_len(CTX, nb, c_channels)?;
+    if out_sums.len() < expected_out {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: expected_out,
+            actual: out_sums.len(),
+        });
+    }
+    if out_counts.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_counts.len(),
+        });
+    }
+    if reconstruct_sparse_mfb && node_sums.len() < c_channels {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: c_channels,
+            actual: node_sums.len(),
+        });
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if matches!(resolved, KernelBackend::Avx2 | KernelBackend::Avx512) {
+        if let Some(src) = as_f32_slice(&ordered_channels[..expected_in]) {
+            return match resolved {
+                KernelBackend::Avx512 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx512f+avx512dq+avx512vl on x86_64 was verified
+                    // by `KernelBackend::resolve` immediately prior to this call.
+                    unsafe {
+                        channel_simd_avx512::build_col_indexed_f32(
+                            col,
+                            meta,
+                            indices,
+                            indices_sorted,
+                            src,
+                            c_channels,
+                            node_sums,
+                            reconstruct_sparse_mfb,
+                            out_sums,
+                            out_counts,
+                        )
+                    }
+                }
+                KernelBackend::Avx2 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx2 on x86_64 was verified by
+                    // `KernelBackend::resolve` immediately prior to this call.
+                    unsafe {
+                        channel_simd_avx2::build_col_indexed_f32(
+                            col,
+                            meta,
+                            indices,
+                            indices_sorted,
+                            src,
+                            c_channels,
+                            node_sums,
+                            reconstruct_sparse_mfb,
+                            out_sums,
+                            out_counts,
+                        )
+                    }
+                }
+                _ => unreachable!(),
+            };
+        }
+        if let Some(src) = as_f64_slice(&ordered_channels[..expected_in]) {
+            return match resolved {
+                KernelBackend::Avx512 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx512f+avx512dq+avx512vl on x86_64 was verified
+                    // by `KernelBackend::resolve` immediately prior to this call.
+                    unsafe {
+                        channel_simd_avx512::build_col_indexed_f64(
+                            col,
+                            meta,
+                            indices,
+                            indices_sorted,
+                            src,
+                            c_channels,
+                            node_sums,
+                            reconstruct_sparse_mfb,
+                            out_sums,
+                            out_counts,
+                        )
+                    }
+                }
+                KernelBackend::Avx2 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx2 on x86_64 was verified by
+                    // `KernelBackend::resolve` immediately prior to this call.
+                    unsafe {
+                        channel_simd_avx2::build_col_indexed_f64(
+                            col,
+                            meta,
+                            indices,
+                            indices_sorted,
+                            src,
+                            c_channels,
+                            node_sums,
+                            reconstruct_sparse_mfb,
+                            out_sums,
+                            out_counts,
+                        )
+                    }
+                }
+                _ => unreachable!(),
+            };
+        }
+    }
+
+    let _ = resolved;
+    build_channel_column_histogram_indexed_scalar(
+        col,
+        meta,
+        indices,
+        indices_sorted,
+        &ordered_channels[..expected_in],
+        c_channels,
+        node_sums,
+        reconstruct_sparse_mfb,
+        out_sums,
+        out_counts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accum_channel_bundle_raw_contiguous_internal<S: ChannelSample>(
+    col: &BundledColumn,
+    row_range: Range<usize>,
+    ordered_channels: &[S],
+    c_channels: usize,
+    lut: &ChannelEffectiveLut<'_>,
+    slot_len: usize,
+    group_sums: &mut [f64],
+    group_counts: &mut [u32],
+    zero_output: bool,
+    resolved: KernelBackend,
+) -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    if matches!(resolved, KernelBackend::Avx2 | KernelBackend::Avx512) {
+        if let Some(src) = as_f32_slice(ordered_channels) {
+            return match resolved {
+                KernelBackend::Avx512 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx512f+avx512dq+avx512vl on x86_64 was verified
+                    // by `KernelBackend::resolve` prior to calling this internal helper.
+                    unsafe {
+                        channel_simd_avx512::accum_bundle_contig_f32(
+                            col,
+                            row_range,
+                            src,
+                            c_channels,
+                            lut,
+                            slot_len,
+                            group_sums,
+                            group_counts,
+                            zero_output,
+                        )
+                    }
+                }
+                KernelBackend::Avx2 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx2 on x86_64 was verified by
+                    // `KernelBackend::resolve` prior to calling this internal helper.
+                    unsafe {
+                        channel_simd_avx2::accum_bundle_contig_f32(
+                            col,
+                            row_range,
+                            src,
+                            c_channels,
+                            lut,
+                            slot_len,
+                            group_sums,
+                            group_counts,
+                            zero_output,
+                        )
+                    }
+                }
+                _ => unreachable!(),
+            };
+        }
+        if let Some(src) = as_f64_slice(ordered_channels) {
+            return match resolved {
+                KernelBackend::Avx512 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx512f+avx512dq+avx512vl on x86_64 was verified
+                    // by `KernelBackend::resolve` prior to calling this internal helper.
+                    unsafe {
+                        channel_simd_avx512::accum_bundle_contig_f64(
+                            col,
+                            row_range,
+                            src,
+                            c_channels,
+                            lut,
+                            slot_len,
+                            group_sums,
+                            group_counts,
+                            zero_output,
+                        )
+                    }
+                }
+                KernelBackend::Avx2 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx2 on x86_64 was verified by
+                    // `KernelBackend::resolve` prior to calling this internal helper.
+                    unsafe {
+                        channel_simd_avx2::accum_bundle_contig_f64(
+                            col,
+                            row_range,
+                            src,
+                            c_channels,
+                            lut,
+                            slot_len,
+                            group_sums,
+                            group_counts,
+                            zero_output,
+                        )
+                    }
+                }
+                _ => unreachable!(),
+            };
+        }
+    }
+
+    let _ = resolved;
+    accum_channel_bundle_raw_contiguous_scalar(
+        col,
+        row_range,
+        ordered_channels,
+        c_channels,
+        lut,
+        slot_len,
+        group_sums,
+        group_counts,
+        zero_output,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accum_channel_bundle_raw_indexed_internal<S: ChannelSample>(
+    col: &BundledColumn,
+    indices: &[u32],
+    indices_sorted: bool,
+    ordered_channels: &[S],
+    c_channels: usize,
+    lut: &ChannelEffectiveLut<'_>,
+    slot_len: usize,
+    group_sums: &mut [f64],
+    group_counts: &mut [u32],
+    zero_output: bool,
+    resolved: KernelBackend,
+) -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    if matches!(resolved, KernelBackend::Avx2 | KernelBackend::Avx512) {
+        if let Some(src) = as_f32_slice(ordered_channels) {
+            return match resolved {
+                KernelBackend::Avx512 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx512f+avx512dq+avx512vl on x86_64 was verified
+                    // by `KernelBackend::resolve` prior to calling this internal helper.
+                    unsafe {
+                        channel_simd_avx512::accum_bundle_indexed_f32(
+                            col,
+                            indices,
+                            indices_sorted,
+                            src,
+                            c_channels,
+                            lut,
+                            slot_len,
+                            group_sums,
+                            group_counts,
+                            zero_output,
+                        )
+                    }
+                }
+                KernelBackend::Avx2 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx2 on x86_64 was verified by
+                    // `KernelBackend::resolve` prior to calling this internal helper.
+                    unsafe {
+                        channel_simd_avx2::accum_bundle_indexed_f32(
+                            col,
+                            indices,
+                            indices_sorted,
+                            src,
+                            c_channels,
+                            lut,
+                            slot_len,
+                            group_sums,
+                            group_counts,
+                            zero_output,
+                        )
+                    }
+                }
+                _ => unreachable!(),
+            };
+        }
+        if let Some(src) = as_f64_slice(ordered_channels) {
+            return match resolved {
+                KernelBackend::Avx512 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx512f+avx512dq+avx512vl on x86_64 was verified
+                    // by `KernelBackend::resolve` prior to calling this internal helper.
+                    unsafe {
+                        channel_simd_avx512::accum_bundle_indexed_f64(
+                            col,
+                            indices,
+                            indices_sorted,
+                            src,
+                            c_channels,
+                            lut,
+                            slot_len,
+                            group_sums,
+                            group_counts,
+                            zero_output,
+                        )
+                    }
+                }
+                KernelBackend::Avx2 => {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Runtime support for avx2 on x86_64 was verified by
+                    // `KernelBackend::resolve` prior to calling this internal helper.
+                    unsafe {
+                        channel_simd_avx2::accum_bundle_indexed_f64(
+                            col,
+                            indices,
+                            indices_sorted,
+                            src,
+                            c_channels,
+                            lut,
+                            slot_len,
+                            group_sums,
+                            group_counts,
+                            zero_output,
+                        )
+                    }
+                }
+                _ => unreachable!(),
+            };
+        }
+    }
+
+    let _ = resolved;
+    accum_channel_bundle_raw_indexed_scalar(
+        col,
+        indices,
+        indices_sorted,
+        ordered_channels,
+        c_channels,
+        lut,
+        slot_len,
+        group_sums,
+        group_counts,
+        zero_output,
+    )
+}
+
+/// Raw EFB bundle LUT scatter-accumulation (`DenseU8`, `DenseU16`, `SparseU8`, `SparseU16`) into
+/// zeroed `group_sums[0..slot_len * c_channels]` and `group_counts[0..slot_len]` over `row_range`.
+#[allow(clippy::too_many_arguments)]
+pub fn accum_channel_bundle_raw_contiguous<S: ChannelSample>(
+    col: &BundledColumn,
+    row_range: Range<usize>,
+    ordered_channels: &[S],
+    c_channels: usize,
+    lut: &[u32],
+    slot_len: usize,
+    group_sums: &mut [f64],
+    group_counts: &mut [u32],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "accum_channel_bundle_raw_contiguous";
+    let resolved = backend.resolve()?;
+    validate_c_channels(c_channels)?;
+    let num_rows = col.num_rows();
+    if row_range.start > row_range.end || row_range.end > num_rows {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "row_range {}..{} out of bounds for num_rows={num_rows}",
+                row_range.start, row_range.end
+            ),
+        });
+    }
+    let expected_in = checked_mul_len(CTX, row_range.len(), c_channels)?;
+    if ordered_channels.len() < expected_in {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: expected_in,
+            actual: ordered_channels.len(),
+        });
+    }
+    let expected_sums = checked_mul_len(CTX, slot_len, c_channels)?;
+    if group_sums.len() < expected_sums {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: expected_sums,
+            actual: group_sums.len(),
+        });
+    }
+    if group_counts.len() < slot_len {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: slot_len,
+            actual: group_counts.len(),
+        });
+    }
+    let eff = ChannelEffectiveLut::Direct(lut);
+    accum_channel_bundle_raw_contiguous_internal(
+        col,
+        row_range,
+        &ordered_channels[..expected_in],
+        c_channels,
+        &eff,
+        slot_len,
+        group_sums,
+        group_counts,
+        true,
+        resolved,
+    )
+}
+
+/// Indexed raw EFB bundle LUT scatter-accumulation into zeroed
+/// `group_sums[0..slot_len * c_channels]` and `group_counts[0..slot_len]`.
+#[allow(clippy::too_many_arguments)]
+pub fn accum_channel_bundle_raw_indexed<S: ChannelSample>(
+    col: &BundledColumn,
+    indices: &[u32],
+    indices_sorted: bool,
+    ordered_channels: &[S],
+    c_channels: usize,
+    lut: &[u32],
+    slot_len: usize,
+    group_sums: &mut [f64],
+    group_counts: &mut [u32],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "accum_channel_bundle_raw_indexed";
+    let resolved = backend.resolve()?;
+    validate_c_channels(c_channels)?;
+    let expected_in = checked_mul_len(CTX, indices.len(), c_channels)?;
+    if ordered_channels.len() < expected_in {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: expected_in,
+            actual: ordered_channels.len(),
+        });
+    }
+    let expected_sums = checked_mul_len(CTX, slot_len, c_channels)?;
+    if group_sums.len() < expected_sums {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: expected_sums,
+            actual: group_sums.len(),
+        });
+    }
+    if group_counts.len() < slot_len {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: slot_len,
+            actual: group_counts.len(),
+        });
+    }
+    let eff = ChannelEffectiveLut::Direct(lut);
+    accum_channel_bundle_raw_indexed_internal(
+        col,
+        indices,
+        indices_sorted,
+        &ordered_channels[..expected_in],
+        c_channels,
+        &eff,
+        slot_len,
+        group_sums,
+        group_counts,
+        true,
+        resolved,
+    )
+}
+
+/// Single-pass full-bundle `C`-channel histogram construction over contiguous `row_range`,
+/// including `active_sub_flags` masking, `2^20`-guarded MFB reconstruction, and targeted
+/// MFB-only exact fallback per sub-feature.
+#[allow(clippy::too_many_arguments)]
+pub fn build_channel_bundle_histograms_contiguous<S: ChannelSample>(
+    bundle: &FeatureBundle,
+    row_range: Range<usize>,
+    ordered_channels: &[S],
+    c_channels: usize,
+    node_sums: &[f64],
+    eb_to_rel_slot_bin: &[u32],
+    active_sub_flags: Option<&[bool]>,
+    group_sums: &mut [f64],
+    group_counts: &mut [u32],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "build_channel_bundle_histograms_contiguous";
+    let resolved = backend.resolve()?;
+    validate_c_channels(c_channels)?;
+    let num_rows = bundle.num_rows();
+    if row_range.start > row_range.end || row_range.end > num_rows {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "row_range {}..{} out of bounds for num_rows={num_rows}",
+                row_range.start, row_range.end
+            ),
+        });
+    }
+    let Ok(leaf_count) = u32::try_from(row_range.len()) else {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("row_range len {} exceeds u32::MAX", row_range.len()),
+        });
+    };
+    let expected_in = checked_mul_len(CTX, row_range.len(), c_channels)?;
+    if ordered_channels.len() < expected_in {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: expected_in,
+            actual: ordered_channels.len(),
+        });
+    }
+    if node_sums.len() < c_channels {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: c_channels,
+            actual: node_sums.len(),
+        });
+    }
+
+    let (any_active, has_inactive) = prepare_channel_bundle_active_slices(
+        CTX,
+        bundle,
+        eb_to_rel_slot_bin,
+        active_sub_flags,
+        c_channels,
+        group_sums,
+        group_counts,
+    )?;
+    if leaf_count == 0 || !any_active {
+        return Ok(());
+    }
+
+    let mut masked_u8 = [INACTIVE_BUNDLE_BIN_SLOT; 256];
+    let eff_lut = build_channel_effective_lut(
+        bundle,
+        eb_to_rel_slot_bin,
+        active_sub_flags,
+        has_inactive,
+        &mut masked_u8,
+    );
+    let slot_len = group_counts.len().min(group_sums.len() / c_channels);
+    accum_channel_bundle_raw_contiguous_internal(
+        bundle.column(),
+        row_range.clone(),
+        &ordered_channels[..expected_in],
+        c_channels,
+        &eff_lut,
+        slot_len,
+        group_sums,
+        group_counts,
+        false,
+        resolved,
+    )?;
+
+    for (sub_idx, sub) in bundle.sub_features().iter().enumerate() {
+        if active_sub_flags.is_some_and(|flags| !flags[sub_idx]) {
+            continue;
+        }
+        let (rel_off, rel_end) = channel_active_sub_rel_off(
+            CTX,
+            sub_idx,
+            sub,
+            eb_to_rel_slot_bin,
+            c_channels,
+            group_sums.len(),
+            group_counts.len(),
+        )?;
+        let nb = usize::from(sub.num_bins);
+        let mfb = usize::from(sub.most_freq_bin);
+        let status = reconstruct_channel_most_freq_bin(
+            &mut group_sums[rel_off * c_channels..rel_end * c_channels],
+            &mut group_counts[rel_off..rel_end],
+            nb,
+            mfb,
+            c_channels,
+            node_sums,
+            leaf_count,
+            resolved,
+        )?;
+        if status == SubtractionStatus::NeedsRecompute {
+            let mfb_slot = rel_off + mfb;
+            recompute_bundle_sub_mfb_contiguous(
+                bundle.column(),
+                sub,
+                row_range.clone(),
+                &ordered_channels[..expected_in],
+                c_channels,
+                &mut group_sums[mfb_slot * c_channels..(mfb_slot + 1) * c_channels],
+                &mut group_counts[mfb_slot],
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Indexed single-pass full-bundle `C`-channel histogram construction over `indices`
+/// (duplicate-row safe when `indices_sorted == true`), including `active_sub_flags` masking,
+/// `2^20`-guarded MFB reconstruction, and targeted MFB-only exact fallback per sub-feature.
+#[allow(clippy::too_many_arguments)]
+pub fn build_channel_bundle_histograms_indexed<S: ChannelSample>(
+    bundle: &FeatureBundle,
+    indices: &[u32],
+    indices_sorted: bool,
+    ordered_channels: &[S],
+    c_channels: usize,
+    node_sums: &[f64],
+    eb_to_rel_slot_bin: &[u32],
+    active_sub_flags: Option<&[bool]>,
+    group_sums: &mut [f64],
+    group_counts: &mut [u32],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "build_channel_bundle_histograms_indexed";
+    let resolved = backend.resolve()?;
+    validate_c_channels(c_channels)?;
+    let Ok(leaf_count) = u32::try_from(indices.len()) else {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("indices len {} exceeds u32::MAX", indices.len()),
+        });
+    };
+    let expected_in = checked_mul_len(CTX, indices.len(), c_channels)?;
+    if ordered_channels.len() < expected_in {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: expected_in,
+            actual: ordered_channels.len(),
+        });
+    }
+    if node_sums.len() < c_channels {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: c_channels,
+            actual: node_sums.len(),
+        });
+    }
+
+    let (any_active, has_inactive) = prepare_channel_bundle_active_slices(
+        CTX,
+        bundle,
+        eb_to_rel_slot_bin,
+        active_sub_flags,
+        c_channels,
+        group_sums,
+        group_counts,
+    )?;
+    if leaf_count == 0 || !any_active {
+        return Ok(());
+    }
+
+    let mut masked_u8 = [INACTIVE_BUNDLE_BIN_SLOT; 256];
+    let eff_lut = build_channel_effective_lut(
+        bundle,
+        eb_to_rel_slot_bin,
+        active_sub_flags,
+        has_inactive,
+        &mut masked_u8,
+    );
+    let slot_len = group_counts.len().min(group_sums.len() / c_channels);
+    accum_channel_bundle_raw_indexed_internal(
+        bundle.column(),
+        indices,
+        indices_sorted,
+        &ordered_channels[..expected_in],
+        c_channels,
+        &eff_lut,
+        slot_len,
+        group_sums,
+        group_counts,
+        false,
+        resolved,
+    )?;
+
+    for (sub_idx, sub) in bundle.sub_features().iter().enumerate() {
+        if active_sub_flags.is_some_and(|flags| !flags[sub_idx]) {
+            continue;
+        }
+        let (rel_off, rel_end) = channel_active_sub_rel_off(
+            CTX,
+            sub_idx,
+            sub,
+            eb_to_rel_slot_bin,
+            c_channels,
+            group_sums.len(),
+            group_counts.len(),
+        )?;
+        let nb = usize::from(sub.num_bins);
+        let mfb = usize::from(sub.most_freq_bin);
+        let status = reconstruct_channel_most_freq_bin(
+            &mut group_sums[rel_off * c_channels..rel_end * c_channels],
+            &mut group_counts[rel_off..rel_end],
+            nb,
+            mfb,
+            c_channels,
+            node_sums,
+            leaf_count,
+            resolved,
+        )?;
+        if status == SubtractionStatus::NeedsRecompute {
+            let mfb_slot = rel_off + mfb;
+            recompute_bundle_sub_mfb_indexed(
+                bundle.column(),
+                sub,
+                indices,
+                indices_sorted,
+                &ordered_channels[..expected_in],
+                c_channels,
+                &mut group_sums[mfb_slot * c_channels..(mfb_slot + 1) * c_channels],
+                &mut group_counts[mfb_slot],
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Builds a `C`-channel histogram for one constituent sub-feature `sub_idx` of `bundle` over
+/// `indices` into `out_sums[0..nb * c_channels]` and `out_counts[0..nb]`, with `2^20`-guarded
+/// MFB reconstruction and targeted MFB-only exact fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn build_channel_bundle_subfeature_histogram_indexed<S: ChannelSample>(
+    bundle: &FeatureBundle,
+    sub_idx: usize,
+    indices: &[u32],
+    indices_sorted: bool,
+    ordered_channels: &[S],
+    c_channels: usize,
+    node_sums: &[f64],
+    out_sums: &mut [f64],
+    out_counts: &mut [u32],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "build_channel_bundle_subfeature_histogram_indexed";
+    let resolved = backend.resolve()?;
+    validate_c_channels(c_channels)?;
+    let subs = bundle.sub_features();
+    let Some(&sub) = subs.get(sub_idx) else {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!(
+                "sub_idx ({sub_idx}) out of bounds for bundle with {} sub-features",
+                subs.len()
+            ),
+        });
+    };
+    let Ok(leaf_count) = u32::try_from(indices.len()) else {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("indices len {} exceeds u32::MAX", indices.len()),
+        });
+    };
+    let nb = usize::from(sub.num_bins);
+    let mfb = usize::from(sub.most_freq_bin);
+    let expected_in = checked_mul_len(CTX, indices.len(), c_channels)?;
+    if ordered_channels.len() < expected_in {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: expected_in,
+            actual: ordered_channels.len(),
+        });
+    }
+    if node_sums.len() < c_channels {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: c_channels,
+            actual: node_sums.len(),
+        });
+    }
+    let expected_out = checked_mul_len(CTX, nb, c_channels)?;
+    if out_sums.len() < expected_out {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: expected_out,
+            actual: out_sums.len(),
+        });
+    }
+    if out_counts.len() < nb {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: nb,
+            actual: out_counts.len(),
+        });
+    }
+
+    out_sums[..expected_out].fill(0.0);
+    out_counts[..nb].fill(0);
+    if indices.is_empty() {
+        return Ok(());
+    }
+
+    let num_rows = bundle.num_rows();
+    let total_bins = bundle.total_bins();
+    let lo_eb = sub.bin_offset;
+    let hi_eb = sub.bin_offset + sub.span();
+    let src_exact = &ordered_channels[..expected_in];
+
+    let mut scatter_eb = |eb: u16, pos: usize| -> Result<()> {
+        if eb >= total_bins {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("bundle bin {eb} out of bounds for total_bins={total_bins}"),
+            });
+        }
+        if eb >= lo_eb && eb < hi_eb {
+            let b = usize::from(sub.decode_bin(eb));
+            out_counts[b] += 1;
+            let dst_off = b * c_channels;
+            let src_off = pos * c_channels;
+            #[cfg(target_arch = "x86_64")]
+            if matches!(resolved, KernelBackend::Avx2 | KernelBackend::Avx512) {
+                if let Some(s_f32) = as_f32_slice(src_exact) {
+                    match resolved {
+                        KernelBackend::Avx512 => {
+                            #[allow(unsafe_code)]
+                            // SAFETY: Runtime support for avx512f+avx512dq+avx512vl verified by `resolve()`.
+                            unsafe {
+                                channel_simd_avx512::accum_f32_row(
+                                    out_sums, dst_off, s_f32, src_off, c_channels,
+                                );
+                            }
+                        }
+                        KernelBackend::Avx2 => {
+                            #[allow(unsafe_code)]
+                            // SAFETY: Runtime support for avx2 verified by `resolve()`.
+                            unsafe {
+                                channel_simd_avx2::accum_f32_row(
+                                    out_sums, dst_off, s_f32, src_off, c_channels,
+                                );
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    return Ok(());
+                }
+                if let Some(s_f64) = as_f64_slice(src_exact) {
+                    match resolved {
+                        KernelBackend::Avx512 => {
+                            #[allow(unsafe_code)]
+                            // SAFETY: Runtime support for avx512f+avx512dq+avx512vl verified by `resolve()`.
+                            unsafe {
+                                channel_simd_avx512::accum_f64_row(
+                                    out_sums, dst_off, s_f64, src_off, c_channels,
+                                );
+                            }
+                        }
+                        KernelBackend::Avx2 => {
+                            #[allow(unsafe_code)]
+                            // SAFETY: Runtime support for avx2 verified by `resolve()`.
+                            unsafe {
+                                channel_simd_avx2::accum_f64_row(
+                                    out_sums, dst_off, s_f64, src_off, c_channels,
+                                );
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    return Ok(());
+                }
+            }
+            accum_channel_row_scalar(out_sums, dst_off, src_exact, src_off, c_channels);
+        }
+        Ok(())
+    };
+
+    match bundle.column() {
+        BundledColumn::DenseU8 { bins } => {
+            for (pos, &r_u32) in indices.iter().enumerate() {
+                let r = r_u32 as usize;
+                if r >= num_rows {
+                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                }
+                scatter_eb(u16::from(bins[r]), pos)?;
+            }
+        }
+        BundledColumn::DenseU16 { bins } => {
+            for (pos, &r_u32) in indices.iter().enumerate() {
+                let r = r_u32 as usize;
+                if r >= num_rows {
+                    return Err(oob_row_error(CTX, r_u32, num_rows));
+                }
+                scatter_eb(bins[r], pos)?;
+            }
+        }
+        BundledColumn::SparseU8 {
+            row_indices, bins, ..
+        } => {
+            if indices_sorted {
+                let first_r = indices[0] as usize;
+                let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                for (pos, &r_u32) in indices.iter().enumerate() {
+                    let r = r_u32 as usize;
+                    if r >= num_rows {
+                        return Err(oob_row_error(CTX, r_u32, num_rows));
+                    }
+                    if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                        let next = sp + 1;
+                        if next < row_indices.len() && (row_indices[next] as usize) < r {
+                            sp += row_indices[sp..].partition_point(|&sr| (sr as usize) < r);
+                        } else {
+                            sp = next;
+                        }
+                    }
+                    if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                        scatter_eb(u16::from(bins[sp]), pos)?;
+                    }
+                }
+            } else {
+                for (pos, &r_u32) in indices.iter().enumerate() {
+                    if (r_u32 as usize) >= num_rows {
+                        return Err(oob_row_error(CTX, r_u32, num_rows));
+                    }
+                    if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                        scatter_eb(u16::from(bins[sp]), pos)?;
+                    }
+                }
+            }
+        }
+        BundledColumn::SparseU16 {
+            row_indices, bins, ..
+        } => {
+            if indices_sorted {
+                let first_r = indices[0] as usize;
+                let mut sp = row_indices.partition_point(|&sr| (sr as usize) < first_r);
+                for (pos, &r_u32) in indices.iter().enumerate() {
+                    let r = r_u32 as usize;
+                    if r >= num_rows {
+                        return Err(oob_row_error(CTX, r_u32, num_rows));
+                    }
+                    if sp < row_indices.len() && (row_indices[sp] as usize) < r {
+                        let next = sp + 1;
+                        if next < row_indices.len() && (row_indices[next] as usize) < r {
+                            sp += row_indices[sp..].partition_point(|&sr| (sr as usize) < r);
+                        } else {
+                            sp = next;
+                        }
+                    }
+                    if sp < row_indices.len() && (row_indices[sp] as usize) == r {
+                        scatter_eb(bins[sp], pos)?;
+                    }
+                }
+            } else {
+                for (pos, &r_u32) in indices.iter().enumerate() {
+                    if (r_u32 as usize) >= num_rows {
+                        return Err(oob_row_error(CTX, r_u32, num_rows));
+                    }
+                    if let Ok(sp) = row_indices.binary_search(&r_u32) {
+                        scatter_eb(bins[sp], pos)?;
+                    }
+                }
+            }
+        }
+    }
+
+    let status = reconstruct_channel_most_freq_bin(
+        out_sums, out_counts, nb, mfb, c_channels, node_sums, leaf_count, resolved,
+    )?;
+    if status == SubtractionStatus::NeedsRecompute {
+        recompute_bundle_sub_mfb_indexed(
+            bundle.column(),
+            &sub,
+            indices,
+            indices_sorted,
+            src_exact,
+            c_channels,
+            &mut out_sums[mfb * c_channels..(mfb + 1) * c_channels],
+            &mut out_counts[mfb],
+        );
+    }
+    Ok(())
+}
+
+/// In-place `dst_sums[0..num_bins * c_channels] += src_sums[..]` and checked
+/// `dst_counts[0..num_bins] += src_counts[..]`.
+pub fn merge_channel_histograms_in_place(
+    dst_sums: &mut [f64],
+    dst_counts: &mut [u32],
+    src_sums: &[f64],
+    src_counts: &[u32],
+    num_bins: usize,
+    c_channels: usize,
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "merge_channel_histograms_in_place";
+    let resolved = backend.resolve()?;
+    validate_c_channels(c_channels)?;
+    let expected = checked_mul_len(CTX, num_bins, c_channels)?;
+    if dst_sums.len() < expected {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected,
+            actual: dst_sums.len(),
+        });
+    }
+    if src_sums.len() < expected {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected,
+            actual: src_sums.len(),
+        });
+    }
+    if dst_counts.len() < num_bins {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: num_bins,
+            actual: dst_counts.len(),
+        });
+    }
+    if src_counts.len() < num_bins {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: num_bins,
+            actual: src_counts.len(),
+        });
+    }
+    if num_bins == 0 {
+        return Ok(());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    match resolved {
+        KernelBackend::Avx512 => {
+            #[allow(unsafe_code)]
+            // SAFETY: Runtime support for avx512f+avx512dq+avx512vl on x86_64 was verified
+            // by `KernelBackend::resolve` immediately prior to this call.
+            return unsafe {
+                channel_simd_avx512::merge_in_place(
+                    dst_sums, dst_counts, src_sums, src_counts, num_bins, c_channels,
+                )
+            };
+        }
+        KernelBackend::Avx2 => {
+            #[allow(unsafe_code)]
+            // SAFETY: Runtime support for avx2 on x86_64 was verified by
+            // `KernelBackend::resolve` immediately prior to this call.
+            return unsafe {
+                channel_simd_avx2::merge_in_place(
+                    dst_sums, dst_counts, src_sums, src_counts, num_bins, c_channels,
+                )
+            };
+        }
+        _ => {}
+    }
+
+    let _ = resolved;
+    merge_channel_histograms_in_place_scalar(
+        dst_sums, dst_counts, src_sums, src_counts, num_bins, c_channels,
+    )
+}
+
+/// Out-of-place `2^20`-guarded `C`-channel histogram subtraction (`out = parent - built`).
+#[allow(clippy::too_many_arguments)]
+pub fn subtract_channel_histograms(
+    parent_sums: &[f64],
+    parent_counts: &[u32],
+    built_sums: &[f64],
+    built_counts: &[u32],
+    num_bins: usize,
+    c_channels: usize,
+    out_sums: &mut [f64],
+    out_counts: &mut [u32],
+    backend: KernelBackend,
+) -> Result<SubtractionStatus> {
+    const CTX: &str = "subtract_channel_histograms";
+    let resolved = backend.resolve()?;
+    validate_c_channels(c_channels)?;
+    let expected = checked_mul_len(CTX, num_bins, c_channels)?;
+    if parent_sums.len() < expected {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected,
+            actual: parent_sums.len(),
+        });
+    }
+    if built_sums.len() < expected {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected,
+            actual: built_sums.len(),
+        });
+    }
+    if out_sums.len() < expected {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected,
+            actual: out_sums.len(),
+        });
+    }
+    if parent_counts.len() < num_bins {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: num_bins,
+            actual: parent_counts.len(),
+        });
+    }
+    if built_counts.len() < num_bins {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: num_bins,
+            actual: built_counts.len(),
+        });
+    }
+    if out_counts.len() < num_bins {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: num_bins,
+            actual: out_counts.len(),
+        });
+    }
+    if num_bins == 0 {
+        return Ok(SubtractionStatus::Exact);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    match resolved {
+        KernelBackend::Avx512 => {
+            #[allow(unsafe_code)]
+            // SAFETY: Runtime support for avx512f+avx512dq+avx512vl on x86_64 was verified
+            // by `KernelBackend::resolve` immediately prior to this call.
+            return Ok(unsafe {
+                channel_simd_avx512::subtract_out_of_place(
+                    parent_sums,
+                    parent_counts,
+                    built_sums,
+                    built_counts,
+                    num_bins,
+                    c_channels,
+                    out_sums,
+                    out_counts,
+                )
+            });
+        }
+        KernelBackend::Avx2 => {
+            #[allow(unsafe_code)]
+            // SAFETY: Runtime support for avx2 on x86_64 was verified by
+            // `KernelBackend::resolve` immediately prior to this call.
+            return Ok(unsafe {
+                channel_simd_avx2::subtract_out_of_place(
+                    parent_sums,
+                    parent_counts,
+                    built_sums,
+                    built_counts,
+                    num_bins,
+                    c_channels,
+                    out_sums,
+                    out_counts,
+                )
+            });
+        }
+        _ => {}
+    }
+
+    let _ = resolved;
+    Ok(subtract_channel_histograms_scalar(
+        parent_sums,
+        parent_counts,
+        built_sums,
+        built_counts,
+        num_bins,
+        c_channels,
+        out_sums,
+        out_counts,
+    ))
+}
+
+/// In-place `2^20`-guarded `C`-channel histogram subtraction (`parent_in_out -= built`).
+pub fn subtract_channel_histograms_in_place(
+    parent_in_out_sums: &mut [f64],
+    parent_in_out_counts: &mut [u32],
+    built_sums: &[f64],
+    built_counts: &[u32],
+    num_bins: usize,
+    c_channels: usize,
+    backend: KernelBackend,
+) -> Result<SubtractionStatus> {
+    const CTX: &str = "subtract_channel_histograms_in_place";
+    let resolved = backend.resolve()?;
+    validate_c_channels(c_channels)?;
+    let expected = checked_mul_len(CTX, num_bins, c_channels)?;
+    if parent_in_out_sums.len() < expected {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected,
+            actual: parent_in_out_sums.len(),
+        });
+    }
+    if built_sums.len() < expected {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected,
+            actual: built_sums.len(),
+        });
+    }
+    if parent_in_out_counts.len() < num_bins {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: num_bins,
+            actual: parent_in_out_counts.len(),
+        });
+    }
+    if built_counts.len() < num_bins {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: num_bins,
+            actual: built_counts.len(),
+        });
+    }
+    if num_bins == 0 {
+        return Ok(SubtractionStatus::Exact);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    match resolved {
+        KernelBackend::Avx512 => {
+            #[allow(unsafe_code)]
+            // SAFETY: Runtime support for avx512f+avx512dq+avx512vl on x86_64 was verified
+            // by `KernelBackend::resolve` immediately prior to this call.
+            return Ok(unsafe {
+                channel_simd_avx512::subtract_in_place(
+                    parent_in_out_sums,
+                    parent_in_out_counts,
+                    built_sums,
+                    built_counts,
+                    num_bins,
+                    c_channels,
+                )
+            });
+        }
+        KernelBackend::Avx2 => {
+            #[allow(unsafe_code)]
+            // SAFETY: Runtime support for avx2 on x86_64 was verified by
+            // `KernelBackend::resolve` immediately prior to this call.
+            return Ok(unsafe {
+                channel_simd_avx2::subtract_in_place(
+                    parent_in_out_sums,
+                    parent_in_out_counts,
+                    built_sums,
+                    built_counts,
+                    num_bins,
+                    c_channels,
+                )
+            });
+        }
+        _ => {}
+    }
+
+    let _ = resolved;
+    Ok(subtract_channel_histograms_in_place_scalar(
+        parent_in_out_sums,
+        parent_in_out_counts,
+        built_sums,
+        built_counts,
+        num_bins,
+        c_channels,
+    ))
+}
+
+/// Accumulates `(count, sum_w, sum_wy)` over `rows` indexing into `values` (and optional `weights`)
+/// with `0`-ULP `Scalar == Avx2 == Avx512` determinism and zero heap allocations.
+pub fn accumulate_indexed_sums_f64(
+    rows: &[u32],
+    values: &[f64],
+    weights: Option<&[f64]>,
+    backend: KernelBackend,
+) -> Result<SufficientStatsF64> {
+    const CTX: &str = "accumulate_indexed_sums_f64";
+    let resolved = backend.resolve()?;
+    let Ok(count) = u32::try_from(rows.len()) else {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("sample count {} exceeds u32::MAX", rows.len()),
+        });
+    };
+    if let Some(w) = weights
+        && w.len() != values.len()
+    {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: values.len(),
+            actual: w.len(),
+        });
+    }
+    let n_vals = values.len();
+    for (pos, &r_u32) in rows.iter().enumerate() {
+        let r = r_u32 as usize;
+        if r >= n_vals {
+            return Err(oob_row_error(CTX, r_u32, n_vals));
+        }
+        let v = values[r];
+        if !v.is_finite() {
+            return Err(ArborError::InvalidFloat {
+                context: CTX,
+                index: pos,
+                value: v,
+            });
+        }
+        if let Some(w) = weights {
+            let wi = w[r];
+            if !wi.is_finite() || wi < 0.0 {
+                return Err(ArborError::InvalidFloat {
+                    context: "accumulate_indexed_sums_f64(weights)",
+                    index: pos,
+                    value: wi,
+                });
+            }
+        }
+    }
+    if rows.is_empty() {
+        return Ok(SufficientStatsF64::default());
+    }
+
+    let (sum_w, sum_wy) = {
+        #[cfg(target_arch = "x86_64")]
+        match resolved {
+            KernelBackend::Avx512 => {
+                #[allow(unsafe_code)]
+                // SAFETY: Runtime support for avx512f+avx512dq+avx512vl on x86_64 was verified
+                // by `KernelBackend::resolve` immediately prior to this call.
+                unsafe {
+                    channel_simd_avx512::accumulate_indexed_sums_f64(rows, values, weights)
+                }
+            }
+            KernelBackend::Avx2 => {
+                #[allow(unsafe_code)]
+                // SAFETY: Runtime support for avx2 on x86_64 was verified by
+                // `KernelBackend::resolve` immediately prior to this call.
+                unsafe {
+                    channel_simd_avx2::accumulate_indexed_sums_f64(rows, values, weights)
+                }
+            }
+            _ => accumulate_indexed_sums_f64_scalar(rows, values, weights),
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = resolved;
+            accumulate_indexed_sums_f64_scalar(rows, values, weights)
+        }
+    };
+
+    if !sum_w.is_finite() || !sum_wy.is_finite() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: "sufficient statistic accumulation overflowed f64".to_string(),
+        });
+    }
+    Ok(SufficientStatsF64 {
+        count,
+        sum_w: canonicalize_signed_zero(sum_w),
+        sum_wy: canonicalize_signed_zero(sum_wy),
+    })
+}
+
+/// Directly accumulates left and right `(count, sum_w, sum_wy)` over `rows` for `(column, decision)`
+/// in a single 512-row tiled pass without parent-minus-child subtraction (using `left_bits`:
+/// `SplitDecision::eval_bin(bin) == true` => LEFT), achieving `0`-ULP `Scalar == Avx2 == Avx512`
+/// determinism and zero heap allocations.
+pub fn accumulate_split_stats_f64(
+    rows: &[u32],
+    values: &[f64],
+    weights: Option<&[f64]>,
+    column: PartitionColumn<'_>,
+    decision: SplitDecision<'_>,
+    backend: KernelBackend,
+) -> Result<SplitSufficientStatsF64> {
+    const CTX: &str = "accumulate_split_stats_f64";
+    let resolved = backend.resolve()?;
+    if u32::try_from(rows.len()).is_err() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("sample count {} exceeds u32::MAX", rows.len()),
+        });
+    }
+    column.validate()?;
+    decision.validate(column.num_bins())?;
+    let num_rows = column.num_rows();
+    if values.len() < num_rows {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: num_rows,
+            actual: values.len(),
+        });
+    }
+    if let Some(w) = weights
+        && w.len() != values.len()
+    {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: values.len(),
+            actual: w.len(),
+        });
+    }
+    for (pos, &r_u32) in rows.iter().enumerate() {
+        let r = r_u32 as usize;
+        if r >= num_rows {
+            return Err(oob_row_error(CTX, r_u32, num_rows));
+        }
+        let v = values[r];
+        if !v.is_finite() {
+            return Err(ArborError::InvalidFloat {
+                context: CTX,
+                index: pos,
+                value: v,
+            });
+        }
+        if let Some(w) = weights {
+            let wi = w[r];
+            if !wi.is_finite() || wi < 0.0 {
+                return Err(ArborError::InvalidFloat {
+                    context: "accumulate_split_stats_f64(weights)",
+                    index: pos,
+                    value: wi,
+                });
+            }
+        }
+    }
+    if rows.is_empty() {
+        return Ok(SplitSufficientStatsF64::default());
+    }
+
+    if matches!(column, PartitionColumn::Trivial { .. }) {
+        let total = accumulate_indexed_sums_f64(rows, values, weights, resolved)?;
+        return Ok(if decision.eval_bin(0) {
+            SplitSufficientStatsF64 {
+                left_count: total.count,
+                left_sum_w: total.sum_w,
+                left_sum_wy: total.sum_wy,
+                right_count: 0,
+                right_sum_w: 0.0,
+                right_sum_wy: 0.0,
+            }
+        } else {
+            SplitSufficientStatsF64 {
+                left_count: 0,
+                left_sum_w: 0.0,
+                left_sum_wy: 0.0,
+                right_count: total.count,
+                right_sum_w: total.sum_w,
+                right_sum_wy: total.sum_wy,
+            }
+        });
+    }
+
+    let lut = build_column_u8_lut(column, decision);
+    let part_backend = resolve_partition_backend_for_kernel(resolved);
+    let stats = {
+        #[cfg(target_arch = "x86_64")]
+        match resolved {
+            KernelBackend::Avx512 => {
+                #[allow(unsafe_code)]
+                // SAFETY: Runtime support for avx512f+avx512dq+avx512vl on x86_64 was verified
+                // by `KernelBackend::resolve` immediately prior to this call.
+                unsafe {
+                    channel_simd_avx512::accumulate_split_stats_f64(
+                        rows,
+                        values,
+                        weights,
+                        column,
+                        decision,
+                        &lut,
+                        part_backend,
+                    )?
+                }
+            }
+            KernelBackend::Avx2 => {
+                #[allow(unsafe_code)]
+                // SAFETY: Runtime support for avx2 on x86_64 was verified by
+                // `KernelBackend::resolve` immediately prior to this call.
+                unsafe {
+                    channel_simd_avx2::accumulate_split_stats_f64(
+                        rows,
+                        values,
+                        weights,
+                        column,
+                        decision,
+                        &lut,
+                        part_backend,
+                    )?
+                }
+            }
+            _ => accumulate_split_stats_f64_scalar(
+                rows,
+                values,
+                weights,
+                column,
+                decision,
+                &lut,
+                part_backend,
+            )?,
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            accumulate_split_stats_f64_scalar(
+                rows,
+                values,
+                weights,
+                column,
+                decision,
+                &lut,
+                part_backend,
+            )?
+        }
+    };
+
+    if !stats.left_sum_w.is_finite()
+        || !stats.left_sum_wy.is_finite()
+        || !stats.right_sum_w.is_finite()
+        || !stats.right_sum_wy.is_finite()
+    {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: "split sufficient statistic accumulation overflowed f64".to_string(),
+        });
+    }
+
+    Ok(SplitSufficientStatsF64 {
+        left_count: stats.left_count,
+        left_sum_w: canonicalize_signed_zero(stats.left_sum_w),
+        left_sum_wy: canonicalize_signed_zero(stats.left_sum_wy),
+        right_count: stats.right_count,
+        right_sum_w: canonicalize_signed_zero(stats.right_sum_w),
+        right_sum_wy: canonicalize_signed_zero(stats.right_sum_wy),
+    })
+}
+
+/// Scatters per-sample sufficient statistics `(count, sum_w, sum_wy)` grouped by `leaf_ids[i]`
+/// (`0..num_leaves`) into caller-owned `out_counts[..num_leaves]`, `out_sum_w[..num_leaves]`, and
+/// `out_sum_wy[..num_leaves]` (zeroing `0..num_leaves` after upfront fail-closed validation) with
+/// `0`-ULP `Scalar == Avx2 == Avx512` determinism and zero heap allocations.
+#[allow(clippy::too_many_arguments)]
+pub fn accumulate_leaf_stats_by_id_f64(
+    leaf_ids: &[u32],
+    values: &[f64],
+    weights: Option<&[f64]>,
+    num_leaves: usize,
+    out_counts: &mut [u32],
+    out_sum_w: &mut [f64],
+    out_sum_wy: &mut [f64],
+    backend: KernelBackend,
+) -> Result<()> {
+    const CTX: &str = "accumulate_leaf_stats_by_id_f64";
+    let resolved = backend.resolve()?;
+    if num_leaves == 0 {
+        return Err(ArborError::InvalidConfig {
+            field: "num_leaves",
+            reason: "must be >= 1".to_string(),
+        });
+    }
+    if u32::try_from(leaf_ids.len()).is_err() {
+        return Err(ArborError::InvalidData {
+            context: CTX,
+            reason: format!("sample count {} exceeds u32::MAX", leaf_ids.len()),
+        });
+    }
+    if values.len() != leaf_ids.len() {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: leaf_ids.len(),
+            actual: values.len(),
+        });
+    }
+    if let Some(w) = weights
+        && w.len() != values.len()
+    {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: values.len(),
+            actual: w.len(),
+        });
+    }
+    if out_counts.len() < num_leaves {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: num_leaves,
+            actual: out_counts.len(),
+        });
+    }
+    if out_sum_w.len() < num_leaves {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: num_leaves,
+            actual: out_sum_w.len(),
+        });
+    }
+    if out_sum_wy.len() < num_leaves {
+        return Err(ArborError::ShapeMismatch {
+            context: CTX,
+            expected: num_leaves,
+            actual: out_sum_wy.len(),
+        });
+    }
+
+    // Fail-closed upfront scan reporting earliest offending index before mutating `out_*`.
+    for (i, &lid) in leaf_ids.iter().enumerate() {
+        if (lid as usize) >= num_leaves {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("leaf_ids[{i}] = {lid} out of bounds for num_leaves={num_leaves}"),
+            });
+        }
+        let v = values[i];
+        if !v.is_finite() {
+            return Err(ArborError::InvalidFloat {
+                context: CTX,
+                index: i,
+                value: v,
+            });
+        }
+        if let Some(w) = weights {
+            let wi = w[i];
+            if !wi.is_finite() || wi < 0.0 {
+                return Err(ArborError::InvalidFloat {
+                    context: "accumulate_leaf_stats_by_id_f64(weights)",
+                    index: i,
+                    value: wi,
+                });
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    match resolved {
+        KernelBackend::Avx512 => {
+            #[allow(unsafe_code)]
+            // SAFETY: Runtime support for avx512f+avx512dq+avx512vl on x86_64 was verified
+            // by `KernelBackend::resolve` immediately prior to this call.
+            unsafe {
+                channel_simd_avx512::accumulate_leaf_stats_by_id_f64(
+                    leaf_ids, values, weights, num_leaves, out_counts, out_sum_w, out_sum_wy,
+                );
+            }
+        }
+        KernelBackend::Avx2 => {
+            #[allow(unsafe_code)]
+            // SAFETY: Runtime support for avx2 on x86_64 was verified by
+            // `KernelBackend::resolve` immediately prior to this call.
+            unsafe {
+                channel_simd_avx2::accumulate_leaf_stats_by_id_f64(
+                    leaf_ids, values, weights, num_leaves, out_counts, out_sum_w, out_sum_wy,
+                );
+            }
+        }
+        _ => {
+            accumulate_leaf_stats_by_id_f64_scalar(
+                leaf_ids, values, weights, num_leaves, out_counts, out_sum_w, out_sum_wy,
+            );
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = resolved;
+        accumulate_leaf_stats_by_id_f64_scalar(
+            leaf_ids, values, weights, num_leaves, out_counts, out_sum_w, out_sum_wy,
+        );
+    }
+
+    for l in 0..num_leaves {
+        if !out_sum_w[l].is_finite() || !out_sum_wy[l].is_finite() {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!("leaf {l} sufficient statistic accumulation overflowed f64"),
+            });
+        }
+        out_sum_w[l] = canonicalize_signed_zero(out_sum_w[l]);
+        out_sum_wy[l] = canonicalize_signed_zero(out_sum_wy[l]);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16301,6 +24605,361 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn channel_hist_and_sufficient_stats_miri_0_ulp_parity() {
+        let backends = available_backends();
+        let mut rng = Xoshiro256PlusPlus::from_seed(0xC001_5EED);
+
+        // 1) General C-channel sum, dense (including tiled nb=16, C=17 under Miri), sparse,
+        //    merge, subtract, and MFB reconstruction across f32 & f64.
+        let n = 41usize;
+        for &c_ch in &[1usize, 3, 5, 7, 13, 17] {
+            let vals_f32: Vec<f32> = (0..n * c_ch)
+                .map(|_| ((rng.next_f64() - 0.5) * 20.0) as f32)
+                .collect();
+            let vals_f64: Vec<f64> = (0..n * c_ch)
+                .map(|_| (rng.next_f64() - 0.5) * 20.0)
+                .collect();
+            let idx_sorted: Vec<u32> = (0..n as u32)
+                .map(|i| if i % 7 == 0 && i > 0 { i - 1 } else { i })
+                .collect();
+
+            let mut ref_sum32 = vec![0.0_f64; c_ch];
+            let mut ref_sum64 = vec![0.0_f64; c_ch];
+            sum_channel_values_contiguous(
+                &vals_f32,
+                n,
+                c_ch,
+                17,
+                &mut ref_sum32,
+                KernelBackend::Scalar,
+            )
+            .unwrap();
+            sum_channel_values_contiguous(
+                &vals_f64,
+                n,
+                c_ch,
+                17,
+                &mut ref_sum64,
+                KernelBackend::Scalar,
+            )
+            .unwrap();
+
+            let mut ref_isum32 = vec![0.0_f64; c_ch];
+            let mut ref_isum64 = vec![0.0_f64; c_ch];
+            sum_channel_values_indexed(
+                &vals_f32,
+                &idx_sorted,
+                c_ch,
+                17,
+                &mut ref_isum32,
+                KernelBackend::Scalar,
+            )
+            .unwrap();
+            sum_channel_values_indexed(
+                &vals_f64,
+                &idx_sorted,
+                c_ch,
+                17,
+                &mut ref_isum64,
+                KernelBackend::Scalar,
+            )
+            .unwrap();
+
+            // DenseU8 with nb=16 triggers L1d stack tiling under Miri for C=17 (16*17=272 > 256).
+            let nb = 16usize;
+            let mut raw = AlignedVec::<u8, 64>::try_zeroed(n).unwrap();
+            for r in 0..n {
+                raw.as_mut_slice()[r] = (r * 5 % nb) as u8;
+            }
+            let col_u8 = FeatureColumn::DenseU8 { bins: raw };
+            let meta_u8 = make_meta(nb as u16, 0, false);
+
+            let mut ref_h32 = vec![0.0_f64; nb * c_ch];
+            let mut ref_c32 = vec![0u32; nb];
+            build_channel_column_histogram_contiguous(
+                &col_u8,
+                &meta_u8,
+                0..n,
+                &vals_f32,
+                c_ch,
+                &ref_sum32,
+                true,
+                &mut ref_h32,
+                &mut ref_c32,
+                KernelBackend::Scalar,
+            )
+            .unwrap();
+
+            let mut ref_h64 = vec![0.0_f64; nb * c_ch];
+            let mut ref_c64 = vec![0u32; nb];
+            build_channel_column_histogram_indexed(
+                &col_u8,
+                &meta_u8,
+                &idx_sorted,
+                true,
+                &vals_f64,
+                c_ch,
+                &ref_isum64,
+                true,
+                &mut ref_h64,
+                &mut ref_c64,
+                KernelBackend::Scalar,
+            )
+            .unwrap();
+
+            for &bk in &backends[1..] {
+                let mut got_s32 = vec![0.0_f64; c_ch];
+                let mut got_s64 = vec![0.0_f64; c_ch];
+                sum_channel_values_contiguous(&vals_f32, n, c_ch, 17, &mut got_s32, bk).unwrap();
+                sum_channel_values_contiguous(&vals_f64, n, c_ch, 17, &mut got_s64, bk).unwrap();
+                for c in 0..c_ch {
+                    assert_eq!(got_s32[c].to_bits(), ref_sum32[c].to_bits());
+                    assert_eq!(got_s64[c].to_bits(), ref_sum64[c].to_bits());
+                }
+
+                let mut got_is32 = vec![0.0_f64; c_ch];
+                let mut got_is64 = vec![0.0_f64; c_ch];
+                sum_channel_values_indexed(&vals_f32, &idx_sorted, c_ch, 17, &mut got_is32, bk)
+                    .unwrap();
+                sum_channel_values_indexed(&vals_f64, &idx_sorted, c_ch, 17, &mut got_is64, bk)
+                    .unwrap();
+                for c in 0..c_ch {
+                    assert_eq!(got_is32[c].to_bits(), ref_isum32[c].to_bits());
+                    assert_eq!(got_is64[c].to_bits(), ref_isum64[c].to_bits());
+                }
+
+                let mut got_h32 = vec![0.0_f64; nb * c_ch];
+                let mut got_c32 = vec![0u32; nb];
+                build_channel_column_histogram_contiguous(
+                    &col_u8,
+                    &meta_u8,
+                    0..n,
+                    &vals_f32,
+                    c_ch,
+                    &ref_sum32,
+                    true,
+                    &mut got_h32,
+                    &mut got_c32,
+                    bk,
+                )
+                .unwrap();
+                assert_eq!(got_c32, ref_c32);
+                for i in 0..nb * c_ch {
+                    assert_eq!(got_h32[i].to_bits(), ref_h32[i].to_bits());
+                }
+
+                let mut got_h64 = vec![0.0_f64; nb * c_ch];
+                let mut got_c64 = vec![0u32; nb];
+                build_channel_column_histogram_indexed(
+                    &col_u8,
+                    &meta_u8,
+                    &idx_sorted,
+                    true,
+                    &vals_f64,
+                    c_ch,
+                    &ref_isum64,
+                    true,
+                    &mut got_h64,
+                    &mut got_c64,
+                    bk,
+                )
+                .unwrap();
+                assert_eq!(got_c64, ref_c64);
+                for i in 0..nb * c_ch {
+                    assert_eq!(got_h64[i].to_bits(), ref_h64[i].to_bits());
+                }
+
+                // Merge & subtract + cancellation guard parity.
+                let mut merged_s = ref_h32.clone();
+                let mut merged_c = ref_c32.clone();
+                merge_channel_histograms_in_place(
+                    &mut merged_s,
+                    &mut merged_c,
+                    &ref_h32,
+                    &ref_c32,
+                    nb,
+                    c_ch,
+                    bk,
+                )
+                .unwrap();
+                let mut sub_s = vec![0.0_f64; nb * c_ch];
+                let mut sub_c = vec![0u32; nb];
+                let st = subtract_channel_histograms(
+                    &merged_s, &merged_c, &ref_h32, &ref_c32, nb, c_ch, &mut sub_s, &mut sub_c, bk,
+                )
+                .unwrap();
+                assert_eq!(st, SubtractionStatus::Exact);
+                assert_eq!(sub_c, ref_c32);
+                for i in 0..nb * c_ch {
+                    assert_eq!(sub_s[i].to_bits(), ref_h32[i].to_bits());
+                }
+                let st_ip = subtract_channel_histograms_in_place(
+                    &mut merged_s,
+                    &mut merged_c,
+                    &ref_h32,
+                    &ref_c32,
+                    nb,
+                    c_ch,
+                    bk,
+                )
+                .unwrap();
+                assert_eq!(st_ip, SubtractionStatus::Exact);
+                assert_eq!(merged_c, ref_c32);
+                for i in 0..nb * c_ch {
+                    assert_eq!(merged_s[i].to_bits(), ref_h32[i].to_bits());
+                }
+
+                // Inject single-channel cancellation on last channel & verify NeedsRecompute.
+                let mut bad_p = vec![1.0_f64; nb * c_ch];
+                let mut bad_s = vec![0.5_f64; nb * c_ch];
+                let pc = vec![5u32; nb];
+                let sc = vec![2u32; nb];
+                bad_p[(nb - 1) * c_ch + (c_ch - 1)] = 1e8 + 1e-9;
+                bad_s[(nb - 1) * c_ch + (c_ch - 1)] = 1e8;
+                let st_bad = subtract_channel_histograms(
+                    &bad_p, &pc, &bad_s, &sc, nb, c_ch, &mut sub_s, &mut sub_c, bk,
+                )
+                .unwrap();
+                assert_eq!(st_bad, SubtractionStatus::NeedsRecompute);
+            }
+        }
+
+        // 2) 27B sufficient-statistic accumulators across Scalar == Avx2 == Avx512.
+        let m = 29usize;
+        let vals: Vec<f64> = (0..m).map(|_| (rng.next_f64() - 0.5) * 100.0).collect();
+        let wts: Vec<f64> = (0..m).map(|_| rng.next_f64() * 3.0 + 0.1).collect();
+        let rows: Vec<u32> = (0..m as u32).rev().collect();
+        let bins: Vec<u8> = (0..m).map(|i| (i % 10) as u8).collect();
+        let col = PartitionColumn::DenseU8 {
+            bins: &bins,
+            num_bins: 10,
+        };
+        let dec = SplitDecision {
+            kind: crate::partition::SplitKind::Numerical { threshold: 4 },
+            missing_bin: None,
+            default_left: true,
+        };
+        let num_leaves = 9usize;
+        let leaf_ids: Vec<u32> = (0..m).map(|i| (i * 3 % num_leaves) as u32).collect();
+
+        let ref_idx_u =
+            accumulate_indexed_sums_f64(&rows, &vals, None, KernelBackend::Scalar).unwrap();
+        let ref_idx_w =
+            accumulate_indexed_sums_f64(&rows, &vals, Some(&wts), KernelBackend::Scalar).unwrap();
+        let ref_sp_u =
+            accumulate_split_stats_f64(&rows, &vals, None, col, dec, KernelBackend::Scalar)
+                .unwrap();
+        let ref_sp_w =
+            accumulate_split_stats_f64(&rows, &vals, Some(&wts), col, dec, KernelBackend::Scalar)
+                .unwrap();
+
+        let mut ref_lc_u = vec![0u32; num_leaves];
+        let mut ref_lw_u = vec![0.0_f64; num_leaves];
+        let mut ref_lwy_u = vec![0.0_f64; num_leaves];
+        accumulate_leaf_stats_by_id_f64(
+            &leaf_ids,
+            &vals,
+            None,
+            num_leaves,
+            &mut ref_lc_u,
+            &mut ref_lw_u,
+            &mut ref_lwy_u,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+
+        let mut ref_lc_w = vec![0u32; num_leaves];
+        let mut ref_lw_w = vec![0.0_f64; num_leaves];
+        let mut ref_lwy_w = vec![0.0_f64; num_leaves];
+        accumulate_leaf_stats_by_id_f64(
+            &leaf_ids,
+            &vals,
+            Some(&wts),
+            num_leaves,
+            &mut ref_lc_w,
+            &mut ref_lw_w,
+            &mut ref_lwy_w,
+            KernelBackend::Scalar,
+        )
+        .unwrap();
+
+        for &bk in &backends[1..] {
+            let got_idx_u = accumulate_indexed_sums_f64(&rows, &vals, None, bk).unwrap();
+            let got_idx_w = accumulate_indexed_sums_f64(&rows, &vals, Some(&wts), bk).unwrap();
+            assert_eq!(got_idx_u.count, ref_idx_u.count);
+            assert_eq!(got_idx_u.sum_w.to_bits(), ref_idx_u.sum_w.to_bits());
+            assert_eq!(got_idx_u.sum_wy.to_bits(), ref_idx_u.sum_wy.to_bits());
+            assert_eq!(got_idx_w.count, ref_idx_w.count);
+            assert_eq!(got_idx_w.sum_w.to_bits(), ref_idx_w.sum_w.to_bits());
+            assert_eq!(got_idx_w.sum_wy.to_bits(), ref_idx_w.sum_wy.to_bits());
+
+            let got_sp_u = accumulate_split_stats_f64(&rows, &vals, None, col, dec, bk).unwrap();
+            let got_sp_w =
+                accumulate_split_stats_f64(&rows, &vals, Some(&wts), col, dec, bk).unwrap();
+            assert_eq!(got_sp_u.left_count, ref_sp_u.left_count);
+            assert_eq!(got_sp_u.right_count, ref_sp_u.right_count);
+            assert_eq!(got_sp_u.left_sum_w.to_bits(), ref_sp_u.left_sum_w.to_bits());
+            assert_eq!(
+                got_sp_u.left_sum_wy.to_bits(),
+                ref_sp_u.left_sum_wy.to_bits()
+            );
+            assert_eq!(
+                got_sp_u.right_sum_w.to_bits(),
+                ref_sp_u.right_sum_w.to_bits()
+            );
+            assert_eq!(
+                got_sp_u.right_sum_wy.to_bits(),
+                ref_sp_u.right_sum_wy.to_bits()
+            );
+            assert_eq!(got_sp_w.left_count, ref_sp_w.left_count);
+            assert_eq!(got_sp_w.right_count, ref_sp_w.right_count);
+            assert_eq!(got_sp_w.left_sum_w.to_bits(), ref_sp_w.left_sum_w.to_bits());
+            assert_eq!(
+                got_sp_w.left_sum_wy.to_bits(),
+                ref_sp_w.left_sum_wy.to_bits()
+            );
+            assert_eq!(
+                got_sp_w.right_sum_w.to_bits(),
+                ref_sp_w.right_sum_w.to_bits()
+            );
+            assert_eq!(
+                got_sp_w.right_sum_wy.to_bits(),
+                ref_sp_w.right_sum_wy.to_bits()
+            );
+
+            let mut lc = vec![0u32; num_leaves];
+            let mut lw = vec![0.0_f64; num_leaves];
+            let mut lwy = vec![0.0_f64; num_leaves];
+            accumulate_leaf_stats_by_id_f64(
+                &leaf_ids, &vals, None, num_leaves, &mut lc, &mut lw, &mut lwy, bk,
+            )
+            .unwrap();
+            assert_eq!(lc, ref_lc_u);
+            for l in 0..num_leaves {
+                assert_eq!(lw[l].to_bits(), ref_lw_u[l].to_bits());
+                assert_eq!(lwy[l].to_bits(), ref_lwy_u[l].to_bits());
+            }
+
+            accumulate_leaf_stats_by_id_f64(
+                &leaf_ids,
+                &vals,
+                Some(&wts),
+                num_leaves,
+                &mut lc,
+                &mut lw,
+                &mut lwy,
+                bk,
+            )
+            .unwrap();
+            assert_eq!(lc, ref_lc_w);
+            for l in 0..num_leaves {
+                assert_eq!(lw[l].to_bits(), ref_lw_w[l].to_bits());
+                assert_eq!(lwy[l].to_bits(), ref_lwy_w[l].to_bits());
             }
         }
     }

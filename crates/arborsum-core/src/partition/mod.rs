@@ -25,9 +25,11 @@ use crate::error::{ArborError, Result};
 pub use data_partition::{DataPartition, FeatureSplit};
 #[allow(unused_imports)]
 pub(crate) use data_partition::{
-    ResolvedPartitionBackend, compress_block_dispatch, eval_block_dispatch,
+    ResolvedPartitionBackend, build_column_u8_lut, compress_block_dispatch, eval_block_dispatch,
     resolve_partition_backend,
 };
+#[allow(unused_imports)]
+pub(crate) use scalar::DECISION_BLOCK_ROWS;
 
 /// Contiguous `[start .. start + len)` node slice inside [`crate::arena::DoubleIndexBuf::active`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -755,6 +757,364 @@ impl<'a> ScatterCursor<'a> {
             n_left: 0,
             right_out,
             n_right: 0,
+        }
+    }
+}
+
+/// Counts `(n_left, n_right)` (`n_left + n_right == rows.len()`) for `rows` under `column` and
+/// `decision` without allocating or mutating any index buffers.
+///
+/// Uses `left_bits` (`bit == 1` => LEFT, [`SplitDecision::eval_bin`] `== true` => LEFT) across
+/// stack-only 512-row decision bitmaps (`eval_block_dispatch` + hardware `popcnt`) for dense
+/// columns and `O(log nnz)` sorted windowing + merge for sparse columns.
+pub fn count_split_indices(
+    rows: &[u32],
+    column: PartitionColumn<'_>,
+    decision: SplitDecision<'_>,
+    backend: PartitionBackend,
+) -> Result<(usize, usize)> {
+    let resolved = resolve_partition_backend(backend)?;
+    column.validate()?;
+    decision.validate(column.num_bins())?;
+    if rows.is_empty() {
+        return Ok((0, 0));
+    }
+
+    let num_rows = column.num_rows();
+    let is_non_decreasing = scalar::scan_indices_bounds_and_sorted(rows, num_rows)?;
+
+    match column {
+        PartitionColumn::Trivial { .. } => {
+            return Ok(if decision.eval_bin(0) {
+                (rows.len(), 0)
+            } else {
+                (0, rows.len())
+            });
+        }
+        PartitionColumn::SparseU8 {
+            row_indices,
+            bins,
+            most_freq_bin,
+            ..
+        } if is_non_decreasing => {
+            let mfb_goes_left = decision.eval_bin(u16::from(most_freq_bin));
+            return scalar::count_sparse_sorted_scalar(
+                rows,
+                num_rows,
+                row_indices,
+                bins,
+                mfb_goes_left,
+                |_, b| Ok(decision.eval_bin(u16::from(b))),
+            );
+        }
+        PartitionColumn::SparseU16 {
+            row_indices,
+            bins,
+            most_freq_bin,
+            ..
+        } if is_non_decreasing => {
+            let mfb_goes_left = decision.eval_bin(most_freq_bin);
+            return scalar::count_sparse_sorted_scalar(
+                rows,
+                num_rows,
+                row_indices,
+                bins,
+                mfb_goes_left,
+                |_, b| Ok(decision.eval_bin(b)),
+            );
+        }
+        PartitionColumn::BundledSparseU8 {
+            row_indices,
+            bins,
+            window,
+            ..
+        } if is_non_decreasing => {
+            let mfb_goes_left = decision.eval_bin(window.most_freq_bin);
+            let limit = window.total_bundle_bins;
+            let lut = window.build_u8_lut(&decision);
+            return scalar::count_sparse_sorted_scalar(
+                rows,
+                num_rows,
+                row_indices,
+                bins,
+                mfb_goes_left,
+                |rid, eb| {
+                    if eb == 0 {
+                        return Err(PartitionEvalError::ZeroBundledSparseBin(rid));
+                    }
+                    if u16::from(eb) >= limit {
+                        return Err(PartitionEvalError::InvalidBin {
+                            bin: u16::from(eb),
+                            limit,
+                        });
+                    }
+                    Ok(((lut[(eb >> 6) as usize] >> (eb & 63)) & 1) != 0)
+                },
+            );
+        }
+        PartitionColumn::BundledSparseU16 {
+            row_indices,
+            bins,
+            window,
+            ..
+        } if is_non_decreasing => {
+            let mfb_goes_left = decision.eval_bin(window.most_freq_bin);
+            let limit = window.total_bundle_bins;
+            return scalar::count_sparse_sorted_scalar(
+                rows,
+                num_rows,
+                row_indices,
+                bins,
+                mfb_goes_left,
+                |rid, eb| {
+                    if eb == 0 {
+                        return Err(PartitionEvalError::ZeroBundledSparseBin(rid));
+                    }
+                    if eb >= limit {
+                        return Err(PartitionEvalError::InvalidBin { bin: eb, limit });
+                    }
+                    Ok(decision.eval_bin(window.decode_bin(eb)))
+                },
+            );
+        }
+        _ => {}
+    }
+
+    let lut = build_column_u8_lut(column, decision);
+    let mut total_left = 0usize;
+    for chunk in rows.chunks(scalar::DECISION_BLOCK_ROWS) {
+        let (_left_bits, block_left) = eval_block_dispatch(chunk, column, decision, &lut, resolved)
+            .map_err(|e| e.into_arbor_error(num_rows))?;
+        total_left += usize::from(block_left);
+    }
+
+    Ok((total_left, rows.len() - total_left))
+}
+
+/// Stably partitions `rows` into `out_left[..n_left]` and `out_right[..n_right]` according to
+/// `column` and `decision` (`SplitDecision::eval_bin(bin) == true` => LEFT) with zero heap
+/// allocations, returning `(n_left, n_right)`.
+///
+/// Preserves the exact relative input order of `rows` within both `out_left[..n_left]` and
+/// `out_right[..n_right]`, and produces bit-identical output across `Scalar`, `Avx2`, and `Avx512`.
+///
+/// Requires `out_left.len() >= n_left` and `out_right.len() >= n_right`, returning
+/// [`ArborError::ShapeMismatch`] if either slice is too short. Supports both single-pass
+/// `len >= rows.len()` buffers and two-pass exact-sized `scratch.split_at_mut(n_left)` buffers
+/// sized via [`count_split_indices`].
+pub fn partition_indices_into(
+    rows: &[u32],
+    column: PartitionColumn<'_>,
+    decision: SplitDecision<'_>,
+    out_left: &mut [u32],
+    out_right: &mut [u32],
+    backend: PartitionBackend,
+) -> Result<(usize, usize)> {
+    const CTX: &str = "partition_indices_into";
+    let resolved = resolve_partition_backend(backend)?;
+    column.validate()?;
+    decision.validate(column.num_bins())?;
+    if rows.is_empty() {
+        return Ok((0, 0));
+    }
+
+    let num_rows = column.num_rows();
+    let is_non_decreasing = scalar::scan_indices_bounds_and_sorted(rows, num_rows)?;
+
+    match column {
+        PartitionColumn::Trivial { .. } => {
+            if decision.eval_bin(0) {
+                if out_left.len() < rows.len() {
+                    return Err(ArborError::ShapeMismatch {
+                        context: CTX,
+                        expected: rows.len(),
+                        actual: out_left.len(),
+                    });
+                }
+                out_left[..rows.len()].copy_from_slice(rows);
+                return Ok((rows.len(), 0));
+            }
+            if out_right.len() < rows.len() {
+                return Err(ArborError::ShapeMismatch {
+                    context: CTX,
+                    expected: rows.len(),
+                    actual: out_right.len(),
+                });
+            }
+            out_right[..rows.len()].copy_from_slice(rows);
+            return Ok((0, rows.len()));
+        }
+        PartitionColumn::SparseU8 {
+            row_indices,
+            bins,
+            most_freq_bin,
+            ..
+        } if is_non_decreasing => {
+            let mfb_goes_left = decision.eval_bin(u16::from(most_freq_bin));
+            return scalar::partition_sparse_sorted_into_scalar(
+                CTX,
+                rows,
+                num_rows,
+                row_indices,
+                bins,
+                mfb_goes_left,
+                |_, b| Ok(decision.eval_bin(u16::from(b))),
+                out_left,
+                out_right,
+            );
+        }
+        PartitionColumn::SparseU16 {
+            row_indices,
+            bins,
+            most_freq_bin,
+            ..
+        } if is_non_decreasing => {
+            let mfb_goes_left = decision.eval_bin(most_freq_bin);
+            return scalar::partition_sparse_sorted_into_scalar(
+                CTX,
+                rows,
+                num_rows,
+                row_indices,
+                bins,
+                mfb_goes_left,
+                |_, b| Ok(decision.eval_bin(b)),
+                out_left,
+                out_right,
+            );
+        }
+        PartitionColumn::BundledSparseU8 {
+            row_indices,
+            bins,
+            window,
+            ..
+        } if is_non_decreasing => {
+            let mfb_goes_left = decision.eval_bin(window.most_freq_bin);
+            let limit = window.total_bundle_bins;
+            let lut = window.build_u8_lut(&decision);
+            return scalar::partition_sparse_sorted_into_scalar(
+                CTX,
+                rows,
+                num_rows,
+                row_indices,
+                bins,
+                mfb_goes_left,
+                |rid, eb| {
+                    if eb == 0 {
+                        return Err(PartitionEvalError::ZeroBundledSparseBin(rid));
+                    }
+                    if u16::from(eb) >= limit {
+                        return Err(PartitionEvalError::InvalidBin {
+                            bin: u16::from(eb),
+                            limit,
+                        });
+                    }
+                    Ok(((lut[(eb >> 6) as usize] >> (eb & 63)) & 1) != 0)
+                },
+                out_left,
+                out_right,
+            );
+        }
+        PartitionColumn::BundledSparseU16 {
+            row_indices,
+            bins,
+            window,
+            ..
+        } if is_non_decreasing => {
+            let mfb_goes_left = decision.eval_bin(window.most_freq_bin);
+            let limit = window.total_bundle_bins;
+            return scalar::partition_sparse_sorted_into_scalar(
+                CTX,
+                rows,
+                num_rows,
+                row_indices,
+                bins,
+                mfb_goes_left,
+                |rid, eb| {
+                    if eb == 0 {
+                        return Err(PartitionEvalError::ZeroBundledSparseBin(rid));
+                    }
+                    if eb >= limit {
+                        return Err(PartitionEvalError::InvalidBin { bin: eb, limit });
+                    }
+                    Ok(decision.eval_bin(window.decode_bin(eb)))
+                },
+                out_left,
+                out_right,
+            );
+        }
+        _ => {}
+    }
+
+    let lut = build_column_u8_lut(column, decision);
+    let mut cursor = ScatterCursor::new(out_left, out_right);
+    for chunk in rows.chunks(scalar::DECISION_BLOCK_ROWS) {
+        let (left_bits, block_left_u16) =
+            eval_block_dispatch(chunk, column, decision, &lut, resolved)
+                .map_err(|e| e.into_arbor_error(num_rows))?;
+        let block_left = usize::from(block_left_u16);
+        let block_right = chunk.len() - block_left;
+        let need_left = cursor.n_left + block_left;
+        if need_left > cursor.left_out.len() {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: need_left,
+                actual: cursor.left_out.len(),
+            });
+        }
+        let need_right = cursor.n_right + block_right;
+        if need_right > cursor.right_out.len() {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: need_right,
+                actual: cursor.right_out.len(),
+            });
+        }
+        compress_block_dispatch(chunk, &left_bits, block_left, &mut cursor, resolved);
+    }
+
+    Ok((cursor.n_left, cursor.n_right))
+}
+
+#[cfg(test)]
+mod standalone_tests {
+    use super::*;
+
+    #[test]
+    fn standalone_count_and_partition_indices_miri_parity() {
+        let mut backends = vec![PartitionBackend::Scalar];
+        if is_avx2_available() {
+            backends.push(PartitionBackend::Avx2);
+        }
+        if is_partition_avx512_available() {
+            backends.push(PartitionBackend::Avx512);
+        }
+
+        let bins: Vec<u8> = (0..37).map(|i| (i * 3 % 11) as u8).collect();
+        let col = PartitionColumn::DenseU8 {
+            bins: &bins,
+            num_bins: 11,
+        };
+        let dec = SplitDecision {
+            kind: SplitKind::Numerical { threshold: 5 },
+            missing_bin: Some(10),
+            default_left: false,
+        };
+        let rows: Vec<u32> = (0..37u32).rev().collect();
+        let (exp_l, exp_r): (Vec<u32>, Vec<u32>) = rows
+            .iter()
+            .copied()
+            .partition(|&r| dec.eval_bin(u16::from(bins[r as usize])));
+
+        for &bk in &backends {
+            let (nl, nr) = count_split_indices(&rows, col, dec, bk).unwrap();
+            assert_eq!((nl, nr), (exp_l.len(), exp_r.len()));
+
+            let mut scratch = vec![0u32; rows.len()];
+            let (l_out, r_out) = scratch.split_at_mut(nl);
+            let (pl, pr) = partition_indices_into(&rows, col, dec, l_out, r_out, bk).unwrap();
+            assert_eq!((pl, pr), (nl, nr));
+            assert_eq!(l_out, exp_l.as_slice());
+            assert_eq!(r_out, exp_r.as_slice());
         }
     }
 }

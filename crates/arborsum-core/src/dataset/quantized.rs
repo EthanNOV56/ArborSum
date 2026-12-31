@@ -7,7 +7,9 @@ use crate::binning::{
     StreamingRowBlockBuilder,
 };
 use crate::config::{BinningConfig, DeterminismConfig};
-use crate::dataset::column::{FeatureColumn, FeatureColumnMeta};
+use crate::dataset::column::{
+    FeatureColumn, FeatureColumnMeta, decode_sparse_rows_into, precheck_rows_and_monotonicity,
+};
 use crate::dataset::efb::{BundledColumn, EfbSpec, FeatureBundle, build_efb_bundles};
 use crate::dataset::row_major_bin::{
     RowMajorGroupSource, RowMajorMultiValBin, RowMajorSubFeatureSpec,
@@ -394,6 +396,127 @@ impl QuantizedDataset {
         } else {
             self.columns[feature].bin_at(row)
         }
+    }
+
+    /// Decodes the canonical quantized bin ID (`0..self.column_meta(feature)?.num_bins`) of
+    /// logical `feature` (`0..self.n_features()`) for every row in `rows` into `out_bins`
+    /// (`out_bins.len() == rows.len()`) with zero heap allocations.
+    ///
+    /// Transparently handles all unbundled [`FeatureColumn`] variants (`Trivial`, `DenseU4`,
+    /// `DenseU8`, `DenseU16`, `SparseU8`, `SparseU16`) and all EFB [`FeatureBundle`] sub-feature
+    /// variants (`BundledColumn::{DenseU8, DenseU16, SparseU8, SparseU16}`). Performs fail-closed
+    /// upfront validation so `out_bins` is never partially mutated on error.
+    pub fn decode_feature_rows_into(
+        &self,
+        feature: usize,
+        rows: &[u32],
+        out_bins: &mut [u16],
+    ) -> Result<()> {
+        const CTX: &str = "QuantizedDataset::decode_feature_rows_into";
+        if feature >= self.n_features {
+            return Err(ArborError::InvalidData {
+                context: CTX,
+                reason: format!(
+                    "feature index {feature} out of bounds for dataset with {} features",
+                    self.n_features
+                ),
+            });
+        }
+        if out_bins.len() != rows.len() {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: rows.len(),
+                actual: out_bins.len(),
+            });
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+
+        let Some((bundle_id, sub_idx)) = self.feature_to_bundle[feature] else {
+            return self.columns[feature].decode_rows_into(rows, out_bins);
+        };
+
+        let bundle = &self.bundles[bundle_id as usize];
+        let sub = bundle.sub_features()[sub_idx as usize];
+        let num_rows = self.n_rows;
+        let is_non_decreasing = precheck_rows_and_monotonicity(CTX, rows, num_rows)?;
+
+        match bundle.column() {
+            BundledColumn::DenseU8 { bins } => {
+                let mut lut = [sub.most_freq_bin; 256];
+                let span = sub.span();
+                let mut local = 0u16;
+                while local < span {
+                    let eb = usize::from(sub.bin_offset + local);
+                    if eb < 256 {
+                        lut[eb] = if local < sub.most_freq_bin {
+                            local
+                        } else {
+                            local + 1
+                        };
+                    }
+                    local += 1;
+                }
+                let src = &bins.as_slice()[..num_rows];
+                let m = rows.len();
+                let mut i = 0usize;
+                while i + 4 <= m {
+                    out_bins[i] = lut[usize::from(src[rows[i] as usize])];
+                    out_bins[i + 1] = lut[usize::from(src[rows[i + 1] as usize])];
+                    out_bins[i + 2] = lut[usize::from(src[rows[i + 2] as usize])];
+                    out_bins[i + 3] = lut[usize::from(src[rows[i + 3] as usize])];
+                    i += 4;
+                }
+                while i < m {
+                    out_bins[i] = lut[usize::from(src[rows[i] as usize])];
+                    i += 1;
+                }
+            }
+            BundledColumn::DenseU16 { bins } => {
+                let src = &bins.as_slice()[..num_rows];
+                let m = rows.len();
+                let mut i = 0usize;
+                while i + 4 <= m {
+                    out_bins[i] = sub.decode_bin(src[rows[i] as usize]);
+                    out_bins[i + 1] = sub.decode_bin(src[rows[i + 1] as usize]);
+                    out_bins[i + 2] = sub.decode_bin(src[rows[i + 2] as usize]);
+                    out_bins[i + 3] = sub.decode_bin(src[rows[i + 3] as usize]);
+                    i += 4;
+                }
+                while i < m {
+                    out_bins[i] = sub.decode_bin(src[rows[i] as usize]);
+                    i += 1;
+                }
+            }
+            BundledColumn::SparseU8 {
+                row_indices, bins, ..
+            } => {
+                decode_sparse_rows_into(
+                    rows,
+                    is_non_decreasing,
+                    row_indices.as_slice(),
+                    bins.as_slice(),
+                    sub.most_freq_bin,
+                    |eb| sub.decode_bin(u16::from(eb)),
+                    out_bins,
+                );
+            }
+            BundledColumn::SparseU16 {
+                row_indices, bins, ..
+            } => {
+                decode_sparse_rows_into(
+                    rows,
+                    is_non_decreasing,
+                    row_indices.as_slice(),
+                    bins.as_slice(),
+                    sub.most_freq_bin,
+                    |eb| sub.decode_bin(eb),
+                    out_bins,
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Returns exact active column payload bytes across all unbundled [`FeatureColumn`] buffers
@@ -2183,5 +2306,70 @@ mod tests {
             full_ds.slice_rows(&[u32::MAX]),
             Err(ArborError::InvalidData { .. })
         ));
+    }
+
+    #[test]
+    fn decode_feature_rows_into_and_dense_views_miri_unit() {
+        let n = 19usize;
+        let mut raw8 = crate::arena::AlignedVec::<u8, 64>::try_zeroed(n).unwrap();
+        let mut raw16 = crate::arena::AlignedVec::<u16, 64>::try_zeroed(n).unwrap();
+        for i in 0..n {
+            raw8.as_mut_slice()[i] = (i % 7) as u8;
+            raw16.as_mut_slice()[i] = (i * 19 % 300) as u16;
+        }
+        let col_triv = FeatureColumn::try_new_trivial(n).unwrap();
+        let col_u8 = FeatureColumn::try_new_dense_u8(raw8, 7).unwrap();
+        let col_u16 = FeatureColumn::try_new_dense_u16(raw16, 300).unwrap();
+        assert!(col_triv.as_dense_u8().is_none());
+        assert_eq!(col_u8.as_dense_u8().unwrap().len(), n);
+        assert!(col_u8.as_dense_u16().is_none());
+        assert_eq!(col_u16.as_dense_u16().unwrap().len(), n);
+        assert!(col_u16.as_dense_u8().is_none());
+
+        let meta_t = FeatureColumnMeta {
+            kind: FeatureKind::Numerical,
+            num_bins: 1,
+            default_bin: 0,
+            most_freq_bin: 0,
+            missing_bin: None,
+            has_missing: false,
+            is_trivial: true,
+            sparse_rate: 1.0,
+        };
+        let meta_8 = FeatureColumnMeta {
+            num_bins: 7,
+            is_trivial: false,
+            sparse_rate: 0.0,
+            ..meta_t
+        };
+        let meta_16 = FeatureColumnMeta {
+            num_bins: 300,
+            is_trivial: false,
+            sparse_rate: 0.0,
+            ..meta_t
+        };
+        let ds = QuantizedDataset::try_new(
+            n,
+            vec![col_triv, col_u8, col_u16],
+            vec![meta_t, meta_8, meta_16],
+        )
+        .unwrap();
+
+        let rows = [18u32, 0, 5, 5, 11];
+        let mut out = [0xBEEFu16; 5];
+        ds.decode_feature_rows_into(1, &rows, &mut out).unwrap();
+        for (i, &r) in rows.iter().enumerate() {
+            assert_eq!(out[i], (r as usize % 7) as u16);
+        }
+        ds.decode_feature_rows_into(2, &rows, &mut out).unwrap();
+        for (i, &r) in rows.iter().enumerate() {
+            assert_eq!(out[i], (r as usize * 19 % 300) as u16);
+        }
+        let mut sentinel = [0xCAFEu16; 2];
+        assert!(matches!(
+            ds.decode_feature_rows_into(1, &[0, n as u32], &mut sentinel),
+            Err(ArborError::InvalidData { .. })
+        ));
+        assert_eq!(sentinel, [0xCAFEu16; 2]);
     }
 }

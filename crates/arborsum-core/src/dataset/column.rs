@@ -26,6 +26,106 @@ const MAX_U4_BINS: u16 = 16;
 /// Maximum number of bins representable in `u8` (`0..=255`).
 const MAX_U8_BINS: u16 = 256;
 
+/// Single-pass upfront bounds validation (`rid < num_rows`) and non-decreasing monotonicity check
+/// guaranteeing zero partial mutation of output buffers on error.
+#[inline]
+pub(crate) fn precheck_rows_and_monotonicity(
+    context: &'static str,
+    rows: &[u32],
+    num_rows: usize,
+) -> Result<bool> {
+    let mut is_non_decreasing = true;
+    let mut prev = 0u32;
+    for (pos, &rid) in rows.iter().enumerate() {
+        if (rid as usize) >= num_rows {
+            return Err(ArborError::InvalidData {
+                context,
+                reason: format!(
+                    "row index {rid} at rows[{pos}] out of bounds for column with {num_rows} rows"
+                ),
+            });
+        }
+        if pos > 0 && rid < prev {
+            is_non_decreasing = false;
+        }
+        prev = rid;
+    }
+    Ok(is_non_decreasing)
+}
+
+/// Zero-allocation adaptive sparse row decoder supporting sorted (`O(log nnz)` empty-window
+/// shortcut, ultra-sparse galloping, moderate-sparse two-pointer merge with duplicate-row safety)
+/// and unsorted (`binary_search`) query slices.
+#[inline]
+pub(crate) fn decode_sparse_rows_into<B, F>(
+    rows: &[u32],
+    is_non_decreasing: bool,
+    row_indices: &[u32],
+    bins: &[B],
+    default_bin: u16,
+    decode: F,
+    out_bins: &mut [u16],
+) where
+    B: Copy,
+    F: Fn(B) -> u16,
+{
+    out_bins.fill(default_bin);
+    let m = rows.len();
+    if row_indices.is_empty() || m == 0 {
+        return;
+    }
+    if is_non_decreasing {
+        let lo = row_indices.partition_point(|&sr| sr < rows[0]);
+        let hi = lo + row_indices[lo..].partition_point(|&sr| sr <= rows[m - 1]);
+        if lo == hi {
+            return;
+        }
+        let span = hi - lo;
+        if span.saturating_mul(16) < m {
+            let mut cursor = 0usize;
+            for sp in lo..hi {
+                let sr = row_indices[sp];
+                cursor += rows[cursor..].partition_point(|&qr| qr < sr);
+                if cursor < m && rows[cursor] == sr {
+                    let val = decode(bins[sp]);
+                    while cursor < m && rows[cursor] == sr {
+                        out_bins[cursor] = val;
+                        cursor += 1;
+                    }
+                }
+                if cursor >= m {
+                    break;
+                }
+            }
+        } else {
+            let mut q = 0usize;
+            let mut sp = lo;
+            while q < m && sp < hi {
+                let qr = rows[q];
+                let sr = row_indices[sp];
+                if qr < sr {
+                    q += 1;
+                } else if qr > sr {
+                    sp += 1;
+                } else {
+                    let val = decode(bins[sp]);
+                    while q < m && rows[q] == sr {
+                        out_bins[q] = val;
+                        q += 1;
+                    }
+                    sp += 1;
+                }
+            }
+        }
+    } else {
+        for (i, &rid) in rows.iter().enumerate() {
+            if let Ok(sp) = row_indices.binary_search(&rid) {
+                out_bins[i] = decode(bins[sp]);
+            }
+        }
+    }
+}
+
 fn validate_num_rows(context: &'static str, num_rows: usize) -> Result<u32> {
     if num_rows == 0 {
         return Err(ArborError::InvalidData {
@@ -773,6 +873,139 @@ impl FeatureColumn {
     #[inline]
     pub const fn is_trivial(&self) -> bool {
         matches!(self, Self::Trivial { .. })
+    }
+
+    /// Returns the underlying contiguous `u8` bin slice (`len == self.num_rows()`) when this
+    /// column is stored as [`Self::DenseU8`], or `None` for any other variant.
+    #[inline]
+    pub fn as_dense_u8(&self) -> Option<&[u8]> {
+        match self {
+            Self::DenseU8 { bins } => Some(bins.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns the underlying contiguous `u16` bin slice (`len == self.num_rows()`) when this
+    /// column is stored as [`Self::DenseU16`], or `None` for any other variant.
+    #[inline]
+    pub fn as_dense_u16(&self) -> Option<&[u16]> {
+        match self {
+            Self::DenseU16 { bins } => Some(bins.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Decodes the canonical quantized bin index for every row in `rows` into `out_bins`
+    /// (`out_bins.len() == rows.len()`) with zero heap allocations.
+    ///
+    /// Performs fail-closed upfront validation so `out_bins` is never partially mutated if
+    /// `out_bins.len() != rows.len()` or any row index in `rows` is `>= self.num_rows()`.
+    pub fn decode_rows_into(&self, rows: &[u32], out_bins: &mut [u16]) -> Result<()> {
+        const CTX: &str = "FeatureColumn::decode_rows_into";
+        if out_bins.len() != rows.len() {
+            return Err(ArborError::ShapeMismatch {
+                context: CTX,
+                expected: rows.len(),
+                actual: out_bins.len(),
+            });
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let num_rows = self.num_rows();
+        let is_non_decreasing = precheck_rows_and_monotonicity(CTX, rows, num_rows)?;
+
+        match self {
+            Self::Trivial { .. } => {
+                out_bins.fill(0);
+            }
+            Self::DenseU4 { packed_bins, .. } => {
+                let data = packed_bins.as_slice();
+                let m = rows.len();
+                let mut i = 0usize;
+                while i + 4 <= m {
+                    let r0 = rows[i] as usize;
+                    let r1 = rows[i + 1] as usize;
+                    let r2 = rows[i + 2] as usize;
+                    let r3 = rows[i + 3] as usize;
+                    out_bins[i] = u16::from((data[r0 >> 1] >> ((r0 & 1) << 2)) & 0x0F);
+                    out_bins[i + 1] = u16::from((data[r1 >> 1] >> ((r1 & 1) << 2)) & 0x0F);
+                    out_bins[i + 2] = u16::from((data[r2 >> 1] >> ((r2 & 1) << 2)) & 0x0F);
+                    out_bins[i + 3] = u16::from((data[r3 >> 1] >> ((r3 & 1) << 2)) & 0x0F);
+                    i += 4;
+                }
+                while i < m {
+                    let r = rows[i] as usize;
+                    out_bins[i] = u16::from((data[r >> 1] >> ((r & 1) << 2)) & 0x0F);
+                    i += 1;
+                }
+            }
+            Self::DenseU8 { bins } => {
+                let src = &bins.as_slice()[..num_rows];
+                let m = rows.len();
+                let mut i = 0usize;
+                while i + 4 <= m {
+                    out_bins[i] = u16::from(src[rows[i] as usize]);
+                    out_bins[i + 1] = u16::from(src[rows[i + 1] as usize]);
+                    out_bins[i + 2] = u16::from(src[rows[i + 2] as usize]);
+                    out_bins[i + 3] = u16::from(src[rows[i + 3] as usize]);
+                    i += 4;
+                }
+                while i < m {
+                    out_bins[i] = u16::from(src[rows[i] as usize]);
+                    i += 1;
+                }
+            }
+            Self::DenseU16 { bins } => {
+                let src = &bins.as_slice()[..num_rows];
+                let m = rows.len();
+                let mut i = 0usize;
+                while i + 4 <= m {
+                    out_bins[i] = src[rows[i] as usize];
+                    out_bins[i + 1] = src[rows[i + 1] as usize];
+                    out_bins[i + 2] = src[rows[i + 2] as usize];
+                    out_bins[i + 3] = src[rows[i + 3] as usize];
+                    i += 4;
+                }
+                while i < m {
+                    out_bins[i] = src[rows[i] as usize];
+                    i += 1;
+                }
+            }
+            Self::SparseU8 {
+                row_indices,
+                bins,
+                most_freq_bin,
+                ..
+            } => {
+                decode_sparse_rows_into(
+                    rows,
+                    is_non_decreasing,
+                    row_indices.as_slice(),
+                    bins.as_slice(),
+                    u16::from(*most_freq_bin),
+                    u16::from,
+                    out_bins,
+                );
+            }
+            Self::SparseU16 {
+                row_indices,
+                bins,
+                most_freq_bin,
+                ..
+            } => {
+                decode_sparse_rows_into(
+                    rows,
+                    is_non_decreasing,
+                    row_indices.as_slice(),
+                    bins.as_slice(),
+                    *most_freq_bin,
+                    |b| b,
+                    out_bins,
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Returns the canonical bin index at `row` (`O(1)` for trivial/dense, `O(log nnz)` for sparse).

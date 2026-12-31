@@ -782,3 +782,282 @@ where
     }
     Ok((words, left_count as u16))
 }
+
+/// Counts `(n_left, n_right)` for a pre-validated monotonically non-decreasing `rows` slice over a
+/// sparse or bundled-sparse column (`eval_stored` returns `true` => LEFT, `false` => RIGHT).
+#[inline]
+pub(crate) fn count_sparse_sorted_scalar<B, F>(
+    rows: &[u32],
+    num_rows: usize,
+    row_indices: &[u32],
+    bins: &[B],
+    mfb_goes_left: bool,
+    eval_stored: F,
+) -> Result<(usize, usize)>
+where
+    B: Copy,
+    F: Fn(u32, B) -> core::result::Result<bool, PartitionEvalError>,
+{
+    let k = rows.len();
+    if k == 0 {
+        return Ok((0, 0));
+    }
+    if row_indices.is_empty() {
+        return Ok(if mfb_goes_left { (k, 0) } else { (0, k) });
+    }
+    let lo = row_indices.partition_point(|&r| r < rows[0]);
+    let hi = lo + row_indices[lo..].partition_point(|&r| r <= rows[k - 1]);
+    if lo == hi {
+        return Ok(if mfb_goes_left { (k, 0) } else { (0, k) });
+    }
+
+    let m = hi - lo;
+    let mut n_left = 0usize;
+    if m.saturating_mul(16) < k {
+        let mut cursor = 0usize;
+        for (&sp_row, &sp_bin) in row_indices[lo..hi].iter().zip(&bins[lo..hi]) {
+            let hit = cursor + rows[cursor..].partition_point(|&r| r < sp_row);
+            if mfb_goes_left {
+                n_left += hit - cursor;
+            }
+            cursor = hit;
+            if cursor < k && rows[cursor] == sp_row {
+                let go_left =
+                    eval_stored(sp_row, sp_bin).map_err(|e| e.into_arbor_error(num_rows))?;
+                let mut dup = 0usize;
+                while cursor < k && rows[cursor] == sp_row {
+                    dup += 1;
+                    cursor += 1;
+                }
+                if go_left {
+                    n_left += dup;
+                }
+            }
+            if cursor >= k {
+                break;
+            }
+        }
+        if mfb_goes_left {
+            n_left += k - cursor;
+        }
+    } else {
+        let mut i = 0usize;
+        for (&sp_row, &sp_bin) in row_indices[lo..hi].iter().zip(&bins[lo..hi]) {
+            let run_start = i;
+            while i < k && rows[i] < sp_row {
+                i += 1;
+            }
+            if mfb_goes_left {
+                n_left += i - run_start;
+            }
+            if i < k && rows[i] == sp_row {
+                let go_left =
+                    eval_stored(sp_row, sp_bin).map_err(|e| e.into_arbor_error(num_rows))?;
+                let mut dup = 0usize;
+                while i < k && rows[i] == sp_row {
+                    dup += 1;
+                    i += 1;
+                }
+                if go_left {
+                    n_left += dup;
+                }
+            }
+            if i >= k {
+                break;
+            }
+        }
+        if mfb_goes_left {
+            n_left += k - i;
+        }
+    }
+
+    Ok((n_left, k - n_left))
+}
+
+/// Stably partitions a pre-validated monotonically non-decreasing `rows` slice over a sparse or
+/// bundled-sparse column into `out_left` / `out_right`, verifying slice capacity before writing.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn partition_sparse_sorted_into_scalar<B, F>(
+    context: &'static str,
+    rows: &[u32],
+    num_rows: usize,
+    row_indices: &[u32],
+    bins: &[B],
+    mfb_goes_left: bool,
+    eval_stored: F,
+    out_left: &mut [u32],
+    out_right: &mut [u32],
+) -> Result<(usize, usize)>
+where
+    B: Copy,
+    F: Fn(u32, B) -> core::result::Result<bool, PartitionEvalError>,
+{
+    let k = rows.len();
+    if k == 0 {
+        return Ok((0, 0));
+    }
+
+    let copy_all =
+        |go_left: bool, out_l: &mut [u32], out_r: &mut [u32]| -> Result<(usize, usize)> {
+            if go_left {
+                if out_l.len() < k {
+                    return Err(crate::error::ArborError::ShapeMismatch {
+                        context,
+                        expected: k,
+                        actual: out_l.len(),
+                    });
+                }
+                out_l[..k].copy_from_slice(rows);
+                Ok((k, 0))
+            } else {
+                if out_r.len() < k {
+                    return Err(crate::error::ArborError::ShapeMismatch {
+                        context,
+                        expected: k,
+                        actual: out_r.len(),
+                    });
+                }
+                out_r[..k].copy_from_slice(rows);
+                Ok((0, k))
+            }
+        };
+
+    if row_indices.is_empty() {
+        return copy_all(mfb_goes_left, out_left, out_right);
+    }
+    let lo = row_indices.partition_point(|&r| r < rows[0]);
+    let hi = lo + row_indices[lo..].partition_point(|&r| r <= rows[k - 1]);
+    if lo == hi {
+        return copy_all(mfb_goes_left, out_left, out_right);
+    }
+
+    let m = hi - lo;
+    let mut n_left = 0usize;
+    let mut n_right = 0usize;
+
+    let emit_slice = |go_left: bool,
+                      src: &[u32],
+                      out_l: &mut [u32],
+                      out_r: &mut [u32],
+                      nl: &mut usize,
+                      nr: &mut usize|
+     -> Result<()> {
+        let len = src.len();
+        if len == 0 {
+            return Ok(());
+        }
+        if go_left {
+            let need = *nl + len;
+            if need > out_l.len() {
+                return Err(crate::error::ArborError::ShapeMismatch {
+                    context,
+                    expected: need,
+                    actual: out_l.len(),
+                });
+            }
+            out_l[*nl..need].copy_from_slice(src);
+            *nl = need;
+        } else {
+            let need = *nr + len;
+            if need > out_r.len() {
+                return Err(crate::error::ArborError::ShapeMismatch {
+                    context,
+                    expected: need,
+                    actual: out_r.len(),
+                });
+            }
+            out_r[*nr..need].copy_from_slice(src);
+            *nr = need;
+        }
+        Ok(())
+    };
+
+    if m.saturating_mul(16) < k {
+        let mut cursor = 0usize;
+        for (&sp_row, &sp_bin) in row_indices[lo..hi].iter().zip(&bins[lo..hi]) {
+            let hit = cursor + rows[cursor..].partition_point(|&r| r < sp_row);
+            emit_slice(
+                mfb_goes_left,
+                &rows[cursor..hit],
+                out_left,
+                out_right,
+                &mut n_left,
+                &mut n_right,
+            )?;
+            cursor = hit;
+            if cursor < k && rows[cursor] == sp_row {
+                let go_left =
+                    eval_stored(sp_row, sp_bin).map_err(|e| e.into_arbor_error(num_rows))?;
+                let dup_start = cursor;
+                while cursor < k && rows[cursor] == sp_row {
+                    cursor += 1;
+                }
+                emit_slice(
+                    go_left,
+                    &rows[dup_start..cursor],
+                    out_left,
+                    out_right,
+                    &mut n_left,
+                    &mut n_right,
+                )?;
+            }
+            if cursor >= k {
+                break;
+            }
+        }
+        emit_slice(
+            mfb_goes_left,
+            &rows[cursor..k],
+            out_left,
+            out_right,
+            &mut n_left,
+            &mut n_right,
+        )?;
+    } else {
+        let mut i = 0usize;
+        for (&sp_row, &sp_bin) in row_indices[lo..hi].iter().zip(&bins[lo..hi]) {
+            let run_start = i;
+            while i < k && rows[i] < sp_row {
+                i += 1;
+            }
+            emit_slice(
+                mfb_goes_left,
+                &rows[run_start..i],
+                out_left,
+                out_right,
+                &mut n_left,
+                &mut n_right,
+            )?;
+            if i < k && rows[i] == sp_row {
+                let go_left =
+                    eval_stored(sp_row, sp_bin).map_err(|e| e.into_arbor_error(num_rows))?;
+                let dup_start = i;
+                while i < k && rows[i] == sp_row {
+                    i += 1;
+                }
+                emit_slice(
+                    go_left,
+                    &rows[dup_start..i],
+                    out_left,
+                    out_right,
+                    &mut n_left,
+                    &mut n_right,
+                )?;
+            }
+            if i >= k {
+                break;
+            }
+        }
+        emit_slice(
+            mfb_goes_left,
+            &rows[i..k],
+            out_left,
+            out_right,
+            &mut n_left,
+            &mut n_right,
+        )?;
+    }
+
+    Ok((n_left, n_right))
+}

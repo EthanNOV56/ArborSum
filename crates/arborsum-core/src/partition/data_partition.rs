@@ -879,7 +879,10 @@ const fn degenerate_ranges(range: NodeRange, all_left: bool) -> (NodeRange, Node
 }
 
 #[inline]
-fn build_column_u8_lut(column: PartitionColumn<'_>, decision: SplitDecision<'_>) -> [u64; 4] {
+pub(crate) fn build_column_u8_lut(
+    column: PartitionColumn<'_>,
+    decision: SplitDecision<'_>,
+) -> [u64; 4] {
     match column {
         PartitionColumn::BundledDenseU8 { window, .. }
         | PartitionColumn::BundledSparseU8 { window, .. } => window.build_u8_lut(&decision),
