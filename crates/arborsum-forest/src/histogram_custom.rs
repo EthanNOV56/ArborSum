@@ -4215,3 +4215,13 @@ impl FittedHistogramCustomForest {
         )
     }
 }
+
+mod multichannel;
+
+pub use multichannel::{
+    FittedMultiChannelCustomForest, IdentityLeafMeanEstimator, LeafEstimationContext,
+    LeafValueEstimator, MultiChannelCustomFitError, MultiChannelCustomForestBuilder,
+    MultiChannelCustomForestWorkspace, MultiChannelFeatureHistogramView, MultiChannelFitResult,
+    MultiChannelHistogramNodeContext, MultiChannelHistogramSplitRule, MultiChannelNodeRelabeler,
+    WeightedTargetsRelabeler,
+};

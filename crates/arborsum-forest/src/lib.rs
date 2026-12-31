@@ -129,9 +129,14 @@ pub use exact::{
     SortedNumericalFeature, TreeSampleSplit,
 };
 pub use histogram_custom::{
-    FeatureHistogramView, FittedHistogramCustomForest, HistogramCustomFitError,
-    HistogramCustomForestBuilder, HistogramCustomForestWorkspace, HistogramNodeContext,
-    HistogramSplitChoice, HistogramSplitKind, HistogramSplitRule, IdentityRelabeler, NodeRelabeler,
+    FeatureHistogramView, FittedHistogramCustomForest, FittedMultiChannelCustomForest,
+    HistogramCustomFitError, HistogramCustomForestBuilder, HistogramCustomForestWorkspace,
+    HistogramNodeContext, HistogramSplitChoice, HistogramSplitKind, HistogramSplitRule,
+    IdentityLeafMeanEstimator, IdentityRelabeler, LeafEstimationContext, LeafValueEstimator,
+    MultiChannelCustomFitError, MultiChannelCustomForestBuilder, MultiChannelCustomForestWorkspace,
+    MultiChannelFeatureHistogramView, MultiChannelFitResult, MultiChannelHistogramNodeContext,
+    MultiChannelHistogramSplitRule, MultiChannelNodeRelabeler, NodeRelabeler,
+    WeightedTargetsRelabeler,
 };
 pub use impurity::{
     MAX_FOREST_CLASSES, MAX_RAW_CAT_BITSET_ID, MIN_SPLIT_GAIN_EPS, binary_entropy_ln_split_gain,
@@ -183,6 +188,10 @@ mod tests {
         assert_send_sync::<FittedIsolationForest>();
         assert_send_sync::<FittedExactCustomForest>();
         assert_send_sync::<FittedHistogramCustomForest>();
+        assert_send_sync::<FittedMultiChannelCustomForest>();
+        assert_send_sync::<MultiChannelCustomForestBuilder>();
+        assert_send_sync::<IdentityLeafMeanEstimator<'static>>();
+        assert_send_sync::<WeightedTargetsRelabeler<'static>>();
         assert_send_sync::<ForestLeafMembership>();
         assert_send_sync::<KernelWeightsWorkspace>();
         assert_send_sync::<SparseKernelWeights>();

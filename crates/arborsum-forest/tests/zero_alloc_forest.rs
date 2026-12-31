@@ -16,10 +16,14 @@ use arborsum_forest::{
     ClassificationCriterion, ExactCustomForestBuilder, ExactCustomForestWorkspace,
     ExactForestWorkspace, ExactSplitRule, FeatureHistogramView, ForestBuilderWorkspace,
     HistogramCustomForestBuilder, HistogramNodeContext, HistogramSplitChoice, HistogramSplitKind,
-    HistogramSplitRule, HonestConfig, IdentityRelabeler, IsolationBuilderWorkspace,
-    IsolationForest, IsolationForestConfig, KernelWeightsWorkspace, MaxFeatures, NodeSplitContext,
+    HistogramSplitRule, HonestConfig, IdentityLeafMeanEstimator, IdentityRelabeler,
+    IsolationBuilderWorkspace, IsolationForest, IsolationForestConfig, KernelWeightsWorkspace,
+    MaxFeatures, MultiChannelCustomForestBuilder, MultiChannelCustomForestWorkspace,
+    MultiChannelFeatureHistogramView, MultiChannelHistogramNodeContext,
+    MultiChannelHistogramSplitRule, MultiChannelNodeRelabeler, NodeSplitContext,
     NumericalSplitChoice, RandomForestClassifier, RandomForestConfig, RandomForestRegressor,
     SortedNumericalFeature, SparseKernelWeights, SubsampleSpec, TreeSampleSplit,
+    WeightedTargetsRelabeler,
 };
 
 struct CountingAllocator;
@@ -1129,6 +1133,239 @@ fn m7_t10_zero_heap_allocations_across_forest_builders_isolation_and_batch_infer
                     &mut ws_hist,
                     &mut out_hist,
                 )
+                .unwrap();
+        });
+    }
+
+    // 10. MultiChannelCustomForestWorkspace (`C in {3, 17, 64}`, `dim in {1, 8}`, honest &
+    //     non-honest, `IS_NODE_INVARIANT = false` & `true`, plus `predict_quantized_into`) — 1T & 4T.
+    {
+        struct ZeroAllocMcRule {
+            c: usize,
+        }
+        impl MultiChannelHistogramSplitRule<()> for ZeroAllocMcRule {
+            type Scratch = Vec<f64>;
+            type Error = core::convert::Infallible;
+            fn make_scratch(
+                &self,
+                _max_bins: usize,
+                num_channels: usize,
+            ) -> Result<Vec<f64>, Self::Error> {
+                Ok(vec![0.0_f64; num_channels])
+            }
+            fn score_histogram(
+                &self,
+                node: &MultiChannelHistogramNodeContext<'_>,
+                feature: &MultiChannelFeatureHistogramView<'_>,
+                _ctx: &(),
+                _cat_bitset_out: &mut [u64],
+                scratch: &mut Self::Scratch,
+            ) -> Result<Option<HistogramSplitChoice>, Self::Error> {
+                let c = self.c;
+                let k_fin = usize::from(feature.meta.num_non_missing_bins());
+                let miss_cnt = feature
+                    .meta
+                    .missing_bin
+                    .filter(|_| feature.meta.has_missing)
+                    .map_or(0u32, |mb| feature.counts[usize::from(mb)]);
+                let fin_cnt = node.sample_count.saturating_sub(miss_cnt);
+                scratch[..c].fill(0.0);
+                let mut lc = 0u32;
+                let mut best: Option<HistogramSplitChoice> = None;
+                let wp = node.node_sums[c - 1];
+                for b in 0..k_fin.saturating_sub(1) {
+                    let cb = feature.counts[b];
+                    if cb > 0 {
+                        lc += cb;
+                        let bs = feature.bin_sums(b);
+                        for ch in 0..c {
+                            scratch[ch] += bs[ch];
+                        }
+                    }
+                    let rc = fin_cnt.saturating_sub(lc) + miss_cnt;
+                    let wl = scratch[c - 1];
+                    let wr = wp - wl;
+                    if lc < node.min_samples_leaf
+                        || rc < node.min_samples_leaf
+                        || wl <= 0.0
+                        || wr <= 0.0
+                    {
+                        continue;
+                    }
+                    let sl = scratch[0];
+                    let sr = node.node_sums[0] - sl;
+                    let d = sl / wl - sr / wr;
+                    let score = ((wl * wr) / wp) * d * d;
+                    if score.is_finite() && score > 1e-12 && best.is_none_or(|p| score > p.score) {
+                        best = Some(HistogramSplitChoice {
+                            kind: HistogramSplitKind::Numerical {
+                                threshold_bin: b as u16,
+                            },
+                            default_left: Some(false),
+                            score,
+                        });
+                    }
+                }
+                Ok(best)
+            }
+        }
+
+        struct ZeroAllocMcRelabeler<'a, const INV: bool> {
+            c: usize,
+            y: &'a [f64],
+        }
+        impl<const INV: bool> MultiChannelNodeRelabeler<()> for ZeroAllocMcRelabeler<'_, INV> {
+            const IS_NODE_INVARIANT: bool = INV;
+            type Scratch = ();
+            type Error = core::convert::Infallible;
+            fn num_channels(&self, _: &()) -> usize {
+                self.c
+            }
+            fn make_scratch(&self, _: usize, _: usize) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn relabel_node(
+                &self,
+                node: &NodeSplitContext<'_>,
+                _: &(),
+                out: &mut [f64],
+                _: &mut (),
+            ) -> Result<bool, Self::Error> {
+                let c = self.c;
+                for (i, (&r_u32, &w)) in node
+                    .structure_rows
+                    .iter()
+                    .zip(node.structure_weights.iter())
+                    .enumerate()
+                {
+                    let base = i * c;
+                    let y0 = self.y[r_u32 as usize];
+                    for ch in 0..c - 1 {
+                        out[base + ch] = w * y0 / (ch as f64 + 1.0);
+                    }
+                    out[base + c - 1] = w;
+                }
+                Ok(true)
+            }
+        }
+
+        let y_f64: Vec<f64> = reg_synth.targets.iter().map(|&v| f64::from(v)).collect();
+        let mut y_dim8 = Vec::with_capacity(reg_synth.n_rows * 8);
+        for &yv in &y_f64 {
+            for d in 0..8 {
+                y_dim8.push(yv * (d as f64 + 1.0));
+            }
+        }
+
+        for &(c, dim, honest, mf) in &[
+            (3usize, 1usize, false, MaxFeatures::All),
+            (17usize, 8usize, true, MaxFeatures::Sqrt),
+            (64usize, 8usize, false, MaxFeatures::All),
+        ] {
+            let rule = ZeroAllocMcRule { c };
+            let rel_inv = ZeroAllocMcRelabeler::<true> { c, y: &y_f64 };
+            let rel_noninv = ZeroAllocMcRelabeler::<false> { c, y: &y_f64 };
+            let est = if dim == 1 {
+                IdentityLeafMeanEstimator::new(Some(&y_f64))
+            } else {
+                IdentityLeafMeanEstimator::with_dim(&y_dim8, dim).unwrap()
+            };
+            let mut builder = MultiChannelCustomForestBuilder::new(8)
+                .with_max_depth(5)
+                .with_min_samples_leaf(4)
+                .with_max_features(mf)
+                .with_oob_predictions(true)
+                .with_seed(720);
+            if honest {
+                builder = builder.with_honesty(HonestConfig::default());
+            }
+
+            let mut ws_inv = MultiChannelCustomForestWorkspace::try_new(
+                builder,
+                &reg_ds,
+                &reg_mappers,
+                &rule,
+                &rel_inv,
+                &est,
+                &(),
+                None,
+                None,
+                4,
+            )
+            .unwrap();
+            assert_zero_alloc(
+                &format!("MultiChannel inv C={c} dim={dim} honest={honest} 1T"),
+                || {
+                    let leaves = ws_inv
+                        .build_trees_zero_alloc(&rule, &rel_inv, &est, &(), &pool1)
+                        .unwrap();
+                    assert!(leaves >= 8);
+                },
+            );
+            assert_zero_alloc(
+                &format!("MultiChannel inv C={c} dim={dim} honest={honest} 4T"),
+                || {
+                    let leaves = ws_inv
+                        .build_trees_zero_alloc(&rule, &rel_inv, &est, &(), &pool4)
+                        .unwrap();
+                    assert!(leaves >= 8);
+                },
+            );
+
+            let mut ws_noninv = MultiChannelCustomForestWorkspace::try_new(
+                builder,
+                &reg_ds,
+                &reg_mappers,
+                &rule,
+                &rel_noninv,
+                &est,
+                &(),
+                None,
+                None,
+                4,
+            )
+            .unwrap();
+            assert!(!ws_noninv.uses_histogram_subtraction());
+            assert_zero_alloc(
+                &format!("MultiChannel non-inv C={c} dim={dim} honest={honest} 4T"),
+                || {
+                    let leaves = ws_noninv
+                        .build_trees_zero_alloc(&rule, &rel_noninv, &est, &(), &pool4)
+                        .unwrap();
+                    assert!(leaves >= 8);
+                },
+            );
+        }
+
+        // Also verify `predict_quantized_seq_into` & `predict_quantized_into` (4T) allocate 0 bytes!
+        let rel_wt = WeightedTargetsRelabeler::try_new(&y_dim8, reg_synth.n_rows, 8, None).unwrap();
+        let est8 = IdentityLeafMeanEstimator::with_dim(&y_dim8, 8).unwrap();
+        let rule9 = ZeroAllocMcRule { c: 9 };
+        let fitted_mc = MultiChannelCustomForestBuilder::new(8)
+            .with_max_depth(5)
+            .with_min_samples_leaf(4)
+            .with_seed(721)
+            .fit_quantized_with_pool(
+                &reg_ds,
+                &reg_mappers,
+                &rule9,
+                &rel_wt,
+                &est8,
+                &(),
+                None,
+                None,
+                &pool4,
+            )
+            .unwrap();
+        let mut q_out = vec![0.0_f64; reg_synth.n_rows * 8];
+        assert_zero_alloc("MultiChannel predict_quantized_seq_into dim=8", || {
+            fitted_mc
+                .predict_quantized_seq_into(&reg_ds, &mut q_out)
+                .unwrap();
+        });
+        assert_zero_alloc("MultiChannel predict_quantized_into dim=8 4T", || {
+            fitted_mc
+                .predict_quantized_into(&reg_ds, &mut q_out, &pool4)
                 .unwrap();
         });
     }
