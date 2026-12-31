@@ -98,7 +98,7 @@ enum Command {
     /// Run Tier-A v0.2.1 / v0.3 regression benchmarks across Binning, Core Kernels, GBDT, Forest, and SHAP.
     #[command(name = "bench-v02")]
     BenchV02(BenchV02Args),
-    /// Run Complex-Scenario Regression Suite (S1–S8) with mandatory Host-Load Pre-Flight Gate.
+    /// Run Complex-Scenario Regression Suite (S1–S10) with mandatory Host-Load Pre-Flight Gate.
     #[command(name = "bench-complex")]
     BenchComplex(BenchComplexArgs),
     /// Run cross-ecosystem parity and 1T/NT speed benchmarks vs LightGBM, XGBoost, CatBoost, scikit-learn, and shap.
@@ -1415,7 +1415,7 @@ struct BenchComplexArgs {
     /// Dataset & iteration scale (`--smoke` overrides this to `smoke`).
     #[arg(long, value_enum, default_value_t = ScaleArg::Standard)]
     scale: ScaleArg,
-    /// Scenario filter (`all`, `s1`..`s8`, comma-separated e.g. `s1,s5,s8`, or scenario slugs).
+    /// Scenario filter (`all`, `s1`..`s10`, comma-separated e.g. `s1,s5,s9,s10`, or scenario slugs).
     #[arg(long, default_value = "all")]
     scenario: String,
     /// Explicit N-thread count (omitted auto-detects L3-coherent cores via `CpuTopology::detect()`).

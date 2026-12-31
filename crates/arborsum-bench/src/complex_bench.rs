@@ -16,7 +16,7 @@
 //!      `"valid_for_ab": false` in both JSON and Markdown reports.
 //!    - `--smoke` runs tiny functional sanity dimensions (skipping long timing, also marking
 //!      `"valid_for_ab": false`).
-//! 2. **Complex-Scenario Regression Suite (`S1`–`S8`)**:
+//! 2. **Complex-Scenario Regression Suite (`S1`–`S10`)**:
 //!    Designed to catch real-world multi-component regressions missed by isolated unit
 //!    microbenchmarks AND prevent large L3 / 3D V-Cache (`96 MiB`) from hiding memory-bandwidth
 //!    and prefetch cliffs:
@@ -40,15 +40,25 @@
 //!      `with_train_rows` -> `fit_continue` -> `predict_block_with_range` -> TreeSHAP).
 //!    - **S8 (`s8-cross-isa-determinism`)**: Cross-ISA telemetry + `0`-ULP `det=true` canary
 //!      checksums ready for forced-AVX2 vs AVX-512 verification (with optional JSON baseline diff).
+//!    - **S9 (`s9-parallel-reuse-and-rayon`)**: Cached-pool cold vs warm repeated convenience
+//!      `predict_block` & `explain_block` across `N in {100, 500, 2000, 10000}` + crossover check,
+//!      plus optional `#[cfg(feature = "rayon")]` outer `rayon::par_iter` K-fold cross-fitting
+//!      wall-clock scaling and `0`-ULP parity vs sequential `1T`.
+//!    - **S10 (`s10-extensible-multichannel-and-l0`)**: Multi-channel `C in {2, 8}` vector-leaf
+//!      (`dim = C`) `MultiChannelCustomForestBuilder` (`1T` vs `NT`, `0`-ULP check) + standalone
+//!      L0 `decode_feature_rows_into`, `partition_indices_into`, and `accumulate_split_stats_f64`
+//!      throughput (`1T` & `NT`).
 
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
 use std::process::Command;
+use std::sync::Mutex;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 use std::time::Instant;
@@ -61,6 +71,8 @@ use arborsum_core::{
     StreamingRowBlockBuilder, TreeNode, TreeNodeStat, WorkloadScale, Xoshiro256PlusPlus,
     is_avx2_available, is_avx512_available, scan_unconstrained_numerical_split,
 };
+#[cfg(feature = "rayon")]
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::env_manifest::{RunEnvironment, append_environment_markdown};
@@ -139,7 +151,7 @@ impl From<WorkloadScale> for ComplexScale {
     }
 }
 
-/// Individual scenarios (`S1`–`S8`) in `bench-complex`.
+/// Individual scenarios (`S1`–`S10`) in `bench-complex`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ComplexScenario {
@@ -159,11 +171,15 @@ pub enum ComplexScenario {
     S7,
     /// S8: Cross-ISA telemetry + `0`-ULP `det=true` canary checksums.
     S8,
+    /// S9: Cached-pool cold vs warm reuse (`predict_block` & `explain_block`) + optional outer-Rayon K-fold cross-fitting.
+    S9,
+    /// S10: Extensible multi-channel (`C in {2, 8}`) vector-leaf custom forest + standalone L0 `decode`/`partition`/`accumulate_split_stats_f64`.
+    S10,
 }
 
 impl ComplexScenario {
-    /// All eight scenarios in canonical order.
-    pub const ALL: [Self; 8] = [
+    /// All ten scenarios in canonical order.
+    pub const ALL: [Self; 10] = [
         Self::S1,
         Self::S2,
         Self::S3,
@@ -172,9 +188,11 @@ impl ComplexScenario {
         Self::S6,
         Self::S7,
         Self::S8,
+        Self::S9,
+        Self::S10,
     ];
 
-    /// Short canonical identifier (`"s1"`..`"s8"`).
+    /// Short canonical identifier (`"s1"`..`"s10"`).
     #[must_use]
     pub const fn short_id(self) -> &'static str {
         match self {
@@ -186,6 +204,8 @@ impl ComplexScenario {
             Self::S6 => "s6",
             Self::S7 => "s7",
             Self::S8 => "s8",
+            Self::S9 => "s9",
+            Self::S10 => "s10",
         }
     }
 
@@ -201,11 +221,13 @@ impl ComplexScenario {
             Self::S6 => "s6-treeshap-complex",
             Self::S7 => "s7-composite-pipeline",
             Self::S8 => "s8-cross-isa-determinism",
+            Self::S9 => "s9-parallel-reuse-and-rayon",
+            Self::S10 => "s10-extensible-multichannel-and-l0",
         }
     }
 }
 
-/// Parses a `--scenario` filter string (`"all"`, `"s1"`, `"s1,s5,s8"`, or full slugs) into a
+/// Parses a `--scenario` filter string (`"all"`, `"s1"`, `"s1,s5,s9,s10"`, or full slugs) into a
 /// deduplicated, ordered list of [`ComplexScenario`] values.
 pub fn parse_scenario_filter(filter: &str) -> arborsum::Result<Vec<ComplexScenario>> {
     let trimmed = filter.trim();
@@ -235,11 +257,20 @@ pub fn parse_scenario_filter(filter: &str) -> arborsum::Result<Vec<ComplexScenar
             "s6" | "6" | "s6-treeshap-complex" | "shap" | "treeshap" => ComplexScenario::S6,
             "s7" | "7" | "s7-composite-pipeline" | "pipeline" => ComplexScenario::S7,
             "s8" | "8" | "s8-cross-isa-determinism" | "isa" | "determinism" => ComplexScenario::S8,
+            "s9" | "9" | "s9-parallel-reuse-and-rayon" | "parallel" | "rayon" | "reuse" => {
+                ComplexScenario::S9
+            }
+            "s10"
+            | "10"
+            | "s10-extensible-multichannel-and-l0"
+            | "extensible"
+            | "multichannel"
+            | "l0" => ComplexScenario::S10,
             _ => {
                 return Err(ArborError::InvalidConfig {
                     field: "scenario",
                     reason: format!(
-                        "unknown scenario '{raw_tok}'; expected 'all' or comma-separated s1..s8"
+                        "unknown scenario '{raw_tok}'; expected 'all' or comma-separated s1..s10"
                     ),
                 });
             }
@@ -1504,6 +1535,160 @@ pub struct ComplexBenchReport {
     /// Scenario S8 report (when selected).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s8_cross_isa: Option<S8CrossIsaReport>,
+    /// Scenario S9 report (when selected).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s9_parallel_reuse: Option<S9ParallelReuseReport>,
+    /// Scenario S10 report (when selected).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s10_extensible: Option<S10ExtensibleReport>,
+}
+
+/// Cold vs warmed cached-pool convenience latency entry for one batch size `N` in S9.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct S9ReuseEntry {
+    /// Batch size `N` (`100`, `500`, `2000`, `10000` at standard/full).
+    pub batch_size: usize,
+    /// Whether `TreeEnsemble::would_parallelize_predict` selected parallel execution.
+    pub predict_would_parallelize: bool,
+    /// Cold convenience `predict_block` latency (ms) immediately after `ThreadPool::clear_cache()`.
+    pub predict_cold_ms: f64,
+    /// Warmed convenience `predict_block` latency (ms) reusing the cached pool.
+    pub predict_warm_ms: f64,
+    /// Cold-to-warm latency ratio (`predict_cold_ms / predict_warm_ms`).
+    pub predict_cold_vs_warm_ratio: f64,
+    /// `0`-ULP parity of convenience `predict_block` vs sequential `predict_block_seq_into`.
+    pub predict_zero_ulp_vs_seq: bool,
+    /// Whether `TreeShapExplainer::would_parallelize` selected parallel execution.
+    pub explain_would_parallelize: bool,
+    /// Cold convenience `explain_block` latency (ms) immediately after `ThreadPool::clear_cache()`.
+    pub explain_cold_ms: f64,
+    /// Warmed convenience `explain_block` latency (ms) reusing the cached pool.
+    pub explain_warm_ms: f64,
+    /// Cold-to-warm latency ratio (`explain_cold_ms / explain_warm_ms`).
+    pub explain_cold_vs_warm_ratio: f64,
+    /// `0`-ULP parity of convenience `explain_block` vs sequential `explain_block_seq_into`.
+    pub explain_zero_ulp_vs_seq: bool,
+}
+
+/// Outer `rayon::par_iter` K-fold cross-fitting scaling & parity summary in S9.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct S9RayonKFoldReport {
+    /// Number of folds `K`.
+    pub k_folds: usize,
+    /// Total rows partitioned across `K` folds.
+    pub n_rows: usize,
+    /// Feature columns.
+    pub n_cols: usize,
+    /// Boosting iterations per fold.
+    pub n_estimators: u32,
+    /// Holdout rows explained per fold via `TreeShapExplainer::explain_block`.
+    pub shap_rows_per_fold: usize,
+    /// Sequential `1T` K-fold wall-clock time (ms).
+    pub seq_1t_ms: f64,
+    /// Outer `rayon::par_iter` K-fold wall-clock time (ms).
+    pub rayon_par_ms: f64,
+    /// Wall-clock speedup (`seq_1t_ms / rayon_par_ms`).
+    pub wall_scaling: f64,
+    /// `0`-ULP bitwise parity of all fold predictions and SHAP outputs vs sequential `1T`.
+    pub zero_ulp_vs_seq_1t: bool,
+    /// Exact IEEE-754 FNV-1a checksum of concatenated fold predictions.
+    pub pred_checksum: String,
+    /// Exact IEEE-754 FNV-1a checksum of concatenated fold SHAP attributions.
+    pub shap_checksum: String,
+}
+
+/// S9 report: Cached-pool reuse, small-work crossovers, and outer-Rayon K-fold cross-fitting (`#26`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct S9ParallelReuseReport {
+    /// Feature count for the reuse sweep model.
+    pub n_cols: usize,
+    /// Trees in the reuse sweep model.
+    pub num_trees: usize,
+    /// Configured `NT` thread count for convenience calls.
+    pub threads: usize,
+    /// Whether `arborsum-bench` was compiled with `--features rayon`.
+    pub rayon_feature_enabled: bool,
+    /// Cold vs warm convenience `predict_block` & `explain_block` sweep entries.
+    pub reuse_sweep: Vec<S9ReuseEntry>,
+    /// Outer `rayon::par_iter` K-fold cross-fitting report (present when compiled with `feature = "rayon"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rayon_kfold: Option<S9RayonKFoldReport>,
+}
+
+/// Multi-channel `C` vector-leaf (`dim = C`) custom forest measurement entry in S10.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct S10MultiChannelForestEntry {
+    /// Case identifier (e.g. `"mc-c2-dim2-inv"`, `"mc-c8-dim8-inv"`, `"mc-c8-dim8-node-dep"`).
+    pub case_id: String,
+    /// Number of histogram channels `C`.
+    pub num_channels: usize,
+    /// Vector-leaf output dimension `dim`.
+    pub leaf_vector_dim: usize,
+    /// Whether `MultiChannelNodeRelabeler::IS_NODE_INVARIANT` was `true`.
+    pub node_invariant: bool,
+    /// 1-thread fit wall time (ms) on the pre-quantized dataset.
+    pub fit_1t_ms: f64,
+    /// N-thread fit wall time (ms) on the pre-quantized dataset.
+    pub fit_nt_ms: f64,
+    /// Parallel fit scaling speedup (`fit_1t_ms / fit_nt_ms`).
+    pub fit_scaling: f64,
+    /// 1-thread sequential vector-leaf predict time (ms).
+    pub predict_1t_ms: f64,
+    /// N-thread parallel vector-leaf predict time (ms).
+    pub predict_nt_ms: f64,
+    /// `0`-ULP `1T == NT` parity on holdout vector predictions.
+    pub zero_ulp_1t_vs_nt: bool,
+    /// Exact IEEE-754 FNV-1a checksum of holdout vector predictions.
+    pub pred_checksum: String,
+}
+
+/// Standalone L0 extensible primitive throughput entry (`1T` & `NT`) in S10.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct S10L0PrimitiveEntry {
+    /// Operation identifier (e.g. `"decode-dense-u8"`, `"partition-dense-u8"`, `"split-stats-weighted"`).
+    pub op_id: String,
+    /// Total rows processed per timed pass (`n_tasks * query_rows`).
+    pub total_rows_per_pass: usize,
+    /// Optional 1-thread forced-Scalar baseline time (ms) when backend-selectable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scalar_1t_ms: Option<f64>,
+    /// 1-thread `Auto` wall time (ms).
+    pub time_1t_ms: f64,
+    /// N-thread `Auto` wall time (ms).
+    pub time_nt_ms: f64,
+    /// 1-thread throughput in million rows per second.
+    pub throughput_1t_mrows_per_sec: f64,
+    /// N-thread throughput in million rows per second.
+    pub throughput_nt_mrows_per_sec: f64,
+    /// Parallel scaling speedup (`time_1t_ms / time_nt_ms`).
+    pub scaling_speedup: f64,
+    /// Exact `Scalar == Auto` and `1T == NT` parity.
+    pub zero_ulp_exact: bool,
+    /// Exact FNV-1a digest of output data.
+    pub checksum: String,
+}
+
+/// S10 report: Multi-channel vector-leaf custom forest (`C in {2, 8}`) & standalone L0 primitives (`#21/#27`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct S10ExtensibleReport {
+    /// Forest training rows.
+    pub n_rows: usize,
+    /// Forest feature columns.
+    pub n_cols: usize,
+    /// Trees in each custom forest.
+    pub n_trees: u32,
+    /// Holdout evaluation rows for vector-leaf prediction.
+    pub n_eval: usize,
+    /// Standalone L0 dataset row count.
+    pub l0_n_rows: usize,
+    /// Active query indices per L0 task.
+    pub l0_query_rows: usize,
+    /// Parallel task count used for `1T` vs `NT` L0 throughput sweeps.
+    pub l0_tasks: usize,
+    /// Multi-channel `C in {2, 8}` vector-leaf custom forest entries.
+    pub multichannel_forests: Vec<S10MultiChannelForestEntry>,
+    /// Standalone L0 `decode_feature_rows_into`, `partition_indices_into`, and `accumulate_split_stats_f64` entries.
+    pub l0_primitives: Vec<S10L0PrimitiveEntry>,
 }
 
 // ============================================================================
@@ -4361,10 +4546,1167 @@ fn run_s8_cross_isa(
 }
 
 // ============================================================================
+// Scenario S9: Cached-Pool Reuse, Crossovers & Outer-Rayon K-Fold (#26)
+// ============================================================================
+
+fn run_s9_parallel_reuse(
+    scale: ComplexScale,
+    repeats: usize,
+    seed: u64,
+    effective_threads: usize,
+) -> arborsum::Result<S9ParallelReuseReport> {
+    let (n_train, n_cols, n_est, batch_sizes, pred_warm_iters, shap_warm_iters) = match scale {
+        ComplexScale::Smoke => (
+            192usize,
+            12usize,
+            8u32,
+            [32usize, 64, 128, 256],
+            2usize,
+            1usize,
+        ),
+        ComplexScale::Standard => (
+            4_096usize,
+            32usize,
+            32u32,
+            [100usize, 500, 2_000, 10_000],
+            5usize,
+            3usize,
+        ),
+        ComplexScale::Full => (
+            8_192usize,
+            32usize,
+            48u32,
+            [100usize, 500, 2_000, 10_000],
+            7usize,
+            3usize,
+        ),
+    };
+
+    let (x_tr, sig_tr) = gen_dense_signal_f32(n_train, n_cols, 0.05, seed ^ 0x5901);
+    let y_tr: Vec<f32> = sig_tr.iter().map(|&v| v as f32).collect();
+    let rm_tr = RowMajorView::try_new(&x_tr, n_train, n_cols)?;
+
+    let cfg_model = BoostingConfig::l2()
+        .with_leaf_wise(31, Some(6))
+        .with_n_estimators(n_est)
+        .with_learning_rate(0.1)
+        .with_min_child_samples(8)
+        .with_reg_lambda(1.0)
+        .with_deterministic(true)
+        .with_threads(effective_threads)
+        .with_seed(seed ^ 0x5902);
+    let model = GbdtBooster::new(cfg_model)?.fit_row_major_f32(rm_tr, &y_tr)?;
+
+    let explainer = TreeShapExplainer::new(
+        model.ensemble(),
+        TreeShapConfig::default()
+            .with_algorithm(TreeShapAlgorithm::Linear)
+            .with_threads(effective_threads),
+    )?;
+
+    let max_b = batch_sizes[batch_sizes.len() - 1];
+    let (x_eval, _) = gen_dense_signal_f32(max_b, n_cols, 0.05, seed ^ 0x5903);
+
+    let mut reuse_sweep = Vec::with_capacity(batch_sizes.len());
+    for &b in &batch_sizes {
+        let rm_b = RowMajorView::try_new(&x_eval[..b * n_cols], b, n_cols)?;
+        let view_b = RowBlockView::from(rm_b);
+
+        // 1. Convenience `predict_block` cold vs warmed cached-pool latency + crossover.
+        let predict_would_parallelize = model
+            .ensemble()
+            .would_parallelize_predict(b, 0..model.num_trees());
+
+        let mut pred_seq = vec![0.0_f64; b];
+        model.predict_block_seq_into(view_b, false, &mut pred_seq)?;
+
+        let mut cold_pred_samples = Vec::with_capacity(repeats);
+        let mut last_pred = Vec::new();
+        for _ in 0..repeats {
+            ThreadPool::clear_cache();
+            let t0 = Instant::now();
+            last_pred = model.predict_block(view_b)?;
+            cold_pred_samples.push(t0.elapsed().as_secs_f64() * 1_000.0);
+            black_box(&last_pred);
+        }
+        let predict_cold_ms = median_f64(&mut cold_pred_samples)?;
+        let predict_zero_ulp_vs_seq =
+            assert_f64_slice_bit_exact("complex_bench::s9_pred", &pred_seq, &last_pred).is_ok();
+
+        // Warm pool (already populated by the final cold iteration above; do 1 explicit warmup).
+        let _ = black_box(model.predict_block(view_b)?);
+        let mut warm_pred_samples = Vec::with_capacity(repeats);
+        for _ in 0..repeats {
+            let t0 = Instant::now();
+            for _ in 0..pred_warm_iters {
+                let p = model.predict_block(view_b)?;
+                black_box(&p);
+            }
+            warm_pred_samples
+                .push((t0.elapsed().as_secs_f64() * 1_000.0) / (pred_warm_iters as f64));
+        }
+        let predict_warm_ms = median_f64(&mut warm_pred_samples)?;
+
+        // 2. Convenience `explain_block` cold vs warmed cached-pool latency + crossover.
+        let explain_would_parallelize = explainer.would_parallelize(b);
+        let mut shap_seq = vec![0.0_f64; b * (n_cols + 1)];
+        explainer.explain_block_seq_into(view_b, &mut shap_seq)?;
+
+        let mut cold_shap_samples = Vec::with_capacity(repeats);
+        let mut last_shap = Vec::new();
+        for _ in 0..repeats {
+            ThreadPool::clear_cache();
+            let t0 = Instant::now();
+            last_shap = explainer.explain_block(view_b)?;
+            cold_shap_samples.push(t0.elapsed().as_secs_f64() * 1_000.0);
+            black_box(&last_shap);
+        }
+        let explain_cold_ms = median_f64(&mut cold_shap_samples)?;
+        let explain_zero_ulp_vs_seq =
+            assert_f64_slice_bit_exact("complex_bench::s9_shap", &shap_seq, &last_shap).is_ok();
+
+        let _ = black_box(explainer.explain_block(view_b)?);
+        let mut warm_shap_samples = Vec::with_capacity(repeats);
+        for _ in 0..repeats {
+            let t0 = Instant::now();
+            for _ in 0..shap_warm_iters {
+                let s = explainer.explain_block(view_b)?;
+                black_box(&s);
+            }
+            warm_shap_samples
+                .push((t0.elapsed().as_secs_f64() * 1_000.0) / (shap_warm_iters as f64));
+        }
+        let explain_warm_ms = median_f64(&mut warm_shap_samples)?;
+
+        reuse_sweep.push(S9ReuseEntry {
+            batch_size: b,
+            predict_would_parallelize,
+            predict_cold_ms,
+            predict_warm_ms,
+            predict_cold_vs_warm_ratio: safe_ratio(predict_cold_ms, predict_warm_ms),
+            predict_zero_ulp_vs_seq,
+            explain_would_parallelize,
+            explain_cold_ms,
+            explain_warm_ms,
+            explain_cold_vs_warm_ratio: safe_ratio(explain_cold_ms, explain_warm_ms),
+            explain_zero_ulp_vs_seq,
+        });
+    }
+
+    #[cfg(feature = "rayon")]
+    let rayon_kfold = Some(run_s9_rayon_kfold(scale, repeats, seed)?);
+    #[cfg(not(feature = "rayon"))]
+    let rayon_kfold = None;
+
+    Ok(S9ParallelReuseReport {
+        n_cols,
+        num_trees: model.num_trees(),
+        threads: effective_threads,
+        rayon_feature_enabled: cfg!(feature = "rayon"),
+        reuse_sweep,
+        rayon_kfold,
+    })
+}
+
+#[cfg(feature = "rayon")]
+fn run_s9_rayon_kfold(
+    scale: ComplexScale,
+    repeats: usize,
+    seed: u64,
+) -> arborsum::Result<S9RayonKFoldReport> {
+    let (k_folds, n_rows, n_cols, n_est, shap_rows_per_fold) = match scale {
+        ComplexScale::Smoke => (4usize, 256usize, 12usize, 6u32, 16usize),
+        ComplexScale::Standard => (8usize, 4_096usize, 24usize, 16u32, 64usize),
+        ComplexScale::Full => (8usize, 8_192usize, 24usize, 24u32, 128usize),
+    };
+
+    let (x_all, sig_all) = gen_dense_signal_f32(n_rows, n_cols, 0.05, seed ^ 0x5910);
+    let y_all: Vec<f32> = sig_all.iter().map(|&v| v as f32).collect();
+
+    struct FoldData {
+        x_tr: Vec<f32>,
+        y_tr: Vec<f32>,
+        n_tr: usize,
+        x_val: Vec<f32>,
+        n_val: usize,
+        fold_seed: u64,
+    }
+
+    let fold_size = n_rows / k_folds;
+    let mut folds = Vec::with_capacity(k_folds);
+    for f in 0..k_folds {
+        let val_start = f * fold_size;
+        let val_end = if f + 1 == k_folds {
+            n_rows
+        } else {
+            val_start + fold_size
+        };
+        let n_val = val_end - val_start;
+        let n_tr = n_rows - n_val;
+        let mut x_tr = Vec::with_capacity(n_tr * n_cols);
+        let mut y_tr = Vec::with_capacity(n_tr);
+        let mut x_val = Vec::with_capacity(n_val * n_cols);
+        for r in 0..n_rows {
+            let row = &x_all[r * n_cols..(r + 1) * n_cols];
+            if r >= val_start && r < val_end {
+                x_val.extend_from_slice(row);
+            } else {
+                x_tr.extend_from_slice(row);
+                y_tr.push(y_all[r]);
+            }
+        }
+        folds.push(FoldData {
+            x_tr,
+            y_tr,
+            n_tr,
+            x_val,
+            n_val,
+            fold_seed: seed ^ (0x5920_u64.wrapping_add((f as u64) * 131)),
+        });
+    }
+
+    let run_one_fold =
+        |fd: &FoldData, threads: Option<usize>| -> arborsum::Result<(Vec<f64>, Vec<f64>)> {
+            let rm_tr = RowMajorView::try_new(&fd.x_tr, fd.n_tr, n_cols)?;
+            let rm_val = RowMajorView::try_new(&fd.x_val, fd.n_val, n_cols)?;
+            let n_shap = fd.n_val.min(shap_rows_per_fold);
+            let rm_shap = RowMajorView::try_new(&fd.x_val[..n_shap * n_cols], n_shap, n_cols)?;
+
+            let mut cfg = BoostingConfig::l2()
+                .with_leaf_wise(31, Some(6))
+                .with_n_estimators(n_est)
+                .with_learning_rate(0.1)
+                .with_min_child_samples(8)
+                .with_reg_lambda(1.0)
+                .with_deterministic(true)
+                .with_seed(fd.fold_seed);
+            cfg.parallelism.num_threads = threads;
+
+            let model = GbdtBooster::new(cfg)?.fit_block(RowBlockView::from(rm_tr), &fd.y_tr)?;
+            let preds = model.predict_block(RowBlockView::from(rm_val))?;
+
+            let mut shap_cfg = TreeShapConfig::default().with_algorithm(TreeShapAlgorithm::Linear);
+            shap_cfg.parallelism.num_threads = threads;
+            let explainer = TreeShapExplainer::new(model.ensemble(), shap_cfg)?;
+            let shaps = explainer.explain_block(RowBlockView::from(rm_shap))?;
+            Ok((preds, shaps))
+        };
+
+    // Sequential 1T reference across all K folds.
+    let mut seq_preds = Vec::new();
+    let mut seq_shaps = Vec::new();
+    let seq_1t_ms = time_median_ms(0, repeats, || {
+        seq_preds.clear();
+        seq_shaps.clear();
+        for fd in &folds {
+            let (p, s) = run_one_fold(fd, Some(1))?;
+            seq_preds.extend_from_slice(&p);
+            seq_shaps.extend_from_slice(&s);
+        }
+        black_box(&seq_preds);
+        black_box(&seq_shaps);
+        Ok(())
+    })?;
+
+    // Outer `rayon::par_iter` K-fold cross-fitting (`num_threads = None` tests auto-nesting!).
+    let mut par_preds = Vec::new();
+    let mut par_shaps = Vec::new();
+    let rayon_par_ms = time_median_ms(1, repeats, || {
+        let fold_results: arborsum::Result<Vec<(Vec<f64>, Vec<f64>)>> =
+            folds.par_iter().map(|fd| run_one_fold(fd, None)).collect();
+        let collected = fold_results?;
+        par_preds.clear();
+        par_shaps.clear();
+        for (p, s) in collected {
+            par_preds.extend_from_slice(&p);
+            par_shaps.extend_from_slice(&s);
+        }
+        black_box(&par_preds);
+        black_box(&par_shaps);
+        Ok(())
+    })?;
+
+    let pred_exact =
+        assert_f64_slice_bit_exact("complex_bench::s9_kfold_pred", &seq_preds, &par_preds).is_ok();
+    let shap_exact =
+        assert_f64_slice_bit_exact("complex_bench::s9_kfold_shap", &seq_shaps, &par_shaps).is_ok();
+
+    Ok(S9RayonKFoldReport {
+        k_folds,
+        n_rows,
+        n_cols,
+        n_estimators: n_est,
+        shap_rows_per_fold,
+        seq_1t_ms,
+        rayon_par_ms,
+        wall_scaling: safe_ratio(seq_1t_ms, rayon_par_ms),
+        zero_ulp_vs_seq_1t: pred_exact && shap_exact,
+        pred_checksum: checksum_f64_bits(&par_preds),
+        shap_checksum: checksum_f64_bits(&par_shaps),
+    })
+}
+
+// ============================================================================
+// Scenario S10: Extensible Multi-Channel Forests & L0 Primitives (#21 / #27)
+// ============================================================================
+
+/// Pure domain-neutral `C`-channel centered target relabeler emitting exact `num_channels = C`
+/// channels (`C == dim`).
+///
+/// - `INVARIANT = true`: centers each channel by its global mean (enabling guarded sibling
+///   histogram subtraction inside `MultiChannelCustomForestBuilder`).
+/// - `INVARIANT = false`: centers each channel by the **current node's** mean (fail-closed
+///   direct child histogram rebuild at every node).
+struct S10CenteredChannelRelabeler<'a, const INVARIANT: bool> {
+    targets: &'a [f64],
+    dim: usize,
+    global_means: Vec<f64>,
+}
+
+impl<'a, const INVARIANT: bool> S10CenteredChannelRelabeler<'a, INVARIANT> {
+    fn new(targets: &'a [f64], n_rows: usize, dim: usize) -> Self {
+        let mut global_means = vec![0.0_f64; dim];
+        if n_rows > 0 {
+            let inv_n = 1.0 / (n_rows as f64);
+            for c in 0..dim {
+                let mut acc = 0.0_f64;
+                for r in 0..n_rows {
+                    acc += targets[r * dim + c];
+                }
+                global_means[c] = acc * inv_n;
+            }
+        }
+        Self {
+            targets,
+            dim,
+            global_means,
+        }
+    }
+}
+
+impl<const INVARIANT: bool> MultiChannelNodeRelabeler<()>
+    for S10CenteredChannelRelabeler<'_, INVARIANT>
+{
+    const IS_NODE_INVARIANT: bool = INVARIANT;
+
+    type Scratch = Vec<f64>;
+    type Error = Infallible;
+
+    fn num_channels(&self, _ctx: &()) -> usize {
+        self.dim
+    }
+
+    fn make_scratch(
+        &self,
+        _max_node_samples: usize,
+        num_channels: usize,
+    ) -> std::result::Result<Self::Scratch, Self::Error> {
+        Ok(vec![0.0_f64; num_channels])
+    }
+
+    fn relabel_node(
+        &self,
+        node: &NodeSplitContext<'_>,
+        _ctx: &(),
+        out_channel_values: &mut [f64],
+        scratch: &mut Self::Scratch,
+    ) -> std::result::Result<bool, Self::Error> {
+        let c_dim = self.dim;
+        if node.structure_rows.is_empty() {
+            return Ok(false);
+        }
+        if INVARIANT {
+            for (i, &r_u32) in node.structure_rows.iter().enumerate() {
+                let r = r_u32 as usize;
+                let src = &self.targets[r * c_dim..(r + 1) * c_dim];
+                let dst = &mut out_channel_values[i * c_dim..(i + 1) * c_dim];
+                for ch in 0..c_dim {
+                    dst[ch] = src[ch] - self.global_means[ch];
+                }
+            }
+        } else {
+            scratch[..c_dim].fill(0.0);
+            for &r_u32 in node.structure_rows {
+                let r = r_u32 as usize;
+                let src = &self.targets[r * c_dim..(r + 1) * c_dim];
+                for ch in 0..c_dim {
+                    scratch[ch] += src[ch];
+                }
+            }
+            let inv_n = 1.0 / (node.structure_rows.len() as f64);
+            for m in &mut scratch[..c_dim] {
+                *m *= inv_n;
+            }
+            for (i, &r_u32) in node.structure_rows.iter().enumerate() {
+                let r = r_u32 as usize;
+                let src = &self.targets[r * c_dim..(r + 1) * c_dim];
+                let dst = &mut out_channel_values[i * c_dim..(i + 1) * c_dim];
+                for ch in 0..c_dim {
+                    dst[ch] = src[ch] - scratch[ch];
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Pure domain-neutral `C`-channel unweighted variance-reduction split rule over
+/// `MultiChannelFeatureHistogramView` (`sums[bin * C + c]` and `counts[bin]`).
+#[derive(Clone, Copy, Debug)]
+struct S10MultiChannelVarianceRule;
+
+impl MultiChannelHistogramSplitRule<()> for S10MultiChannelVarianceRule {
+    type Scratch = Vec<f64>;
+    type Error = Infallible;
+
+    fn make_scratch(
+        &self,
+        _max_bins: usize,
+        num_channels: usize,
+    ) -> std::result::Result<Self::Scratch, Self::Error> {
+        Ok(vec![0.0_f64; num_channels * 2])
+    }
+
+    fn score_histogram(
+        &self,
+        node: &MultiChannelHistogramNodeContext<'_>,
+        feature: &MultiChannelFeatureHistogramView<'_>,
+        _ctx: &(),
+        _cat_bitset_out: &mut [u64],
+        scratch: &mut Self::Scratch,
+    ) -> std::result::Result<Option<HistogramSplitChoice>, Self::Error> {
+        if !matches!(feature.meta.kind, FeatureKind::Numerical) {
+            return Ok(None);
+        }
+        let c = feature.num_channels;
+        let k_fin = usize::from(feature.meta.num_non_missing_bins());
+        if k_fin < 2 {
+            return Ok(None);
+        }
+        let miss_bin = feature
+            .meta
+            .missing_bin
+            .filter(|_| feature.meta.has_missing);
+        let miss_cnt = miss_bin.map_or(0u32, |mb| feature.counts[usize::from(mb)]);
+        let tot_cnt = node.sample_count;
+        let min_leaf = node.min_samples_leaf;
+
+        let (left_buf, miss_left_buf) = scratch.split_at_mut(c);
+        left_buf.fill(0.0);
+
+        let inv_n_tot = 1.0 / f64::from(tot_cnt);
+        let mut parent_sq = 0.0_f64;
+        for &sp in node.node_sums.iter().take(c) {
+            parent_sq += sp * sp;
+        }
+        let parent_term = parent_sq * inv_n_tot;
+
+        let eval_score = |l_sums: &[f64], l_cnt: u32, r_cnt: u32| -> Option<f64> {
+            let inv_l = 1.0 / f64::from(l_cnt);
+            let inv_r = 1.0 / f64::from(r_cnt);
+            let mut sum_l_sq = 0.0_f64;
+            let mut sum_r_sq = 0.0_f64;
+            for ch in 0..c {
+                let sl = l_sums[ch];
+                let sr = node.node_sums[ch] - sl;
+                sum_l_sq += sl * sl;
+                sum_r_sq += sr * sr;
+            }
+            let gain = sum_l_sq * inv_l + sum_r_sq * inv_r - parent_term;
+            if gain.is_finite() && gain > 1e-18 {
+                Some(gain)
+            } else {
+                None
+            }
+        };
+
+        let mut fin_l_cnt = 0u32;
+        let mut best: Option<HistogramSplitChoice> = None;
+        let consider =
+            |best: &mut Option<HistogramSplitChoice>, tb: u16, dl: Option<bool>, score: f64| {
+                let replace = match *best {
+                    None => true,
+                    Some(prev) => {
+                        if score != prev.score {
+                            score > prev.score
+                        } else {
+                            let prev_tb = match prev.kind {
+                                HistogramSplitKind::Numerical { threshold_bin } => threshold_bin,
+                                HistogramSplitKind::Categorical { .. } => u16::MAX,
+                            };
+                            if tb != prev_tb {
+                                tb < prev_tb
+                            } else {
+                                dl.unwrap_or(false) && !prev.default_left.unwrap_or(false)
+                            }
+                        }
+                    }
+                };
+                if replace {
+                    *best = Some(HistogramSplitChoice {
+                        kind: HistogramSplitKind::Numerical { threshold_bin: tb },
+                        default_left: dl,
+                        score,
+                    });
+                }
+            };
+
+        for b in 0..k_fin {
+            let cnt_b = feature.counts[b];
+            if cnt_b > 0 {
+                let bs = feature.bin_sums(b);
+                for ch in 0..c {
+                    left_buf[ch] += bs[ch];
+                }
+                fin_l_cnt += cnt_b;
+            }
+            if b + 1 >= k_fin && miss_cnt == 0 {
+                continue;
+            }
+            if miss_cnt == 0 {
+                let r_cnt = tot_cnt.saturating_sub(fin_l_cnt);
+                if fin_l_cnt >= min_leaf
+                    && r_cnt >= min_leaf
+                    && let Some(score) = eval_score(left_buf, fin_l_cnt, r_cnt)
+                {
+                    consider(&mut best, b as u16, None, score);
+                }
+            } else if let Some(mb) = miss_bin {
+                let r_cnt_dr = tot_cnt.saturating_sub(fin_l_cnt);
+                if fin_l_cnt >= min_leaf
+                    && r_cnt_dr >= min_leaf
+                    && let Some(score) = eval_score(left_buf, fin_l_cnt, r_cnt_dr)
+                {
+                    consider(&mut best, b as u16, Some(false), score);
+                }
+                let l_cnt_dl = fin_l_cnt + miss_cnt;
+                let r_cnt_dl = tot_cnt.saturating_sub(l_cnt_dl);
+                if b + 1 < k_fin && l_cnt_dl >= min_leaf && r_cnt_dl >= min_leaf {
+                    let mb_sums = feature.bin_sums(usize::from(mb));
+                    for ch in 0..c {
+                        miss_left_buf[ch] = left_buf[ch] + mb_sums[ch];
+                    }
+                    if let Some(score) = eval_score(&miss_left_buf[..c], l_cnt_dl, r_cnt_dl) {
+                        consider(&mut best, b as u16, Some(true), score);
+                    }
+                }
+            }
+        }
+        Ok(best)
+    }
+}
+
+fn map_mc_fit_err<RE: std::fmt::Display, LE: std::fmt::Display, EE: std::fmt::Display>(
+    err: MultiChannelCustomFitError<RE, LE, EE>,
+) -> ArborError {
+    match err {
+        MultiChannelCustomFitError::Arbor(core_err) => core_err,
+        other => ArborError::InvalidData {
+            context: "complex_bench::s10_multichannel",
+            reason: format!("{other}"),
+        },
+    }
+}
+
+fn run_s10_extensible(
+    scale: ComplexScale,
+    repeats: usize,
+    seed: u64,
+    pool_1t: &ThreadPool,
+    pool_nt: &ThreadPool,
+) -> arborsum::Result<S10ExtensibleReport> {
+    let (n_rows, n_cols, n_trees, max_depth, n_eval, l0_n_rows, l0_query_rows) = match scale {
+        ComplexScale::Smoke => (256usize, 12usize, 4u32, 4u32, 64usize, 1_024usize, 512usize),
+        ComplexScale::Standard => (
+            8_000usize,
+            32usize,
+            32u32,
+            8u32,
+            2_000usize,
+            65_536usize,
+            32_768usize,
+        ),
+        ComplexScale::Full => (
+            16_000usize,
+            48usize,
+            48u32,
+            8u32,
+            4_000usize,
+            131_072usize,
+            65_536usize,
+        ),
+    };
+
+    // ------------------------------------------------------------------------
+    // Part 1: Multi-Channel C in {2, 8} Vector-Leaf (`dim = C`) Custom Forests
+    // ------------------------------------------------------------------------
+    let (x_tr, sig_tr) = gen_dense_signal_f32(n_rows, n_cols, 0.08, seed ^ 0x5A01);
+    let (x_ev, _) = gen_dense_signal_f32(n_eval, n_cols, 0.08, seed ^ 0x5A02);
+    let rm_tr = RowMajorView::try_new(&x_tr, n_rows, n_cols)?;
+    let rm_ev = RowMajorView::try_new(&x_ev, n_eval, n_cols)?;
+    let kinds = vec![FeatureKind::Numerical; n_cols];
+    let binning = BinningConfig::default();
+    let det_cfg = DeterminismConfig::default().with_seed(seed ^ 0x5A03);
+    let (qds, mappers) = QuantizedDataset::from_block(
+        RowBlockView::from(rm_tr),
+        &kinds,
+        &binning,
+        &det_cfg,
+        pool_nt,
+    )?;
+
+    let make_targets = |dim: usize, t_seed: u64| -> Vec<f64> {
+        let mut rng = Xoshiro256PlusPlus::from_seed(t_seed);
+        let mut out = vec![0.0_f64; n_rows * dim];
+        for r in 0..n_rows {
+            let s = sig_tr[r];
+            let f0 = f64::from(x_tr[r * n_cols]);
+            let f1 = f64::from(x_tr[r * n_cols + 1]);
+            let x0 = if f0.is_finite() { f0 } else { 0.0 };
+            let x1 = if f1.is_finite() { f1 } else { 0.0 };
+            for d in 0..dim {
+                let phase = ((d + 1) as f64) * 0.45;
+                let mix = if (d & 1) == 0 { x0 } else { -x1 };
+                let noise = (rng.next_f64() - 0.5) * 0.25;
+                out[r * dim + d] = phase * s + 0.3 * mix + noise;
+            }
+        }
+        out
+    };
+
+    let mut multichannel_forests = Vec::with_capacity(3);
+    let rule = S10MultiChannelVarianceRule;
+
+    // Helper closure factory for (case_id, dim, node_invariant).
+    for &(case_id, dim, node_invariant, c_seed) in &[
+        ("mc-c2-dim2-inv", 2usize, true, seed ^ 0x5A11),
+        ("mc-c8-dim8-inv", 8usize, true, seed ^ 0x5A12),
+        ("mc-c8-dim8-node-dep", 8usize, false, seed ^ 0x5A13),
+    ] {
+        let targets = make_targets(dim, c_seed);
+        let estimator = IdentityLeafMeanEstimator::with_dim(&targets, dim)?;
+        let builder_1t = MultiChannelCustomForestBuilder::new(n_trees)
+            .with_max_depth(Some(max_depth))
+            .with_min_samples_leaf(4)
+            .with_max_features(MaxFeatures::Sqrt)
+            .with_channel_precision(GradHessPrecision::F64)
+            .with_leaf_membership(false)
+            .with_threads(1)
+            .with_deterministic(true)
+            .with_seed(c_seed);
+        let builder_nt = builder_1t.with_threads(pool_nt.num_threads());
+
+        let mut model_1t: Option<FittedMultiChannelCustomForest> = None;
+        let mut model_nt: Option<FittedMultiChannelCustomForest> = None;
+
+        let fit_1t_ms = if node_invariant {
+            let rel = S10CenteredChannelRelabeler::<true>::new(&targets, n_rows, dim);
+            time_median_ms(0, repeats, || {
+                let m = builder_1t
+                    .fit_quantized_with_pool(
+                        &qds,
+                        &mappers,
+                        &rule,
+                        &rel,
+                        &estimator,
+                        &(),
+                        None,
+                        None,
+                        pool_1t,
+                    )
+                    .map_err(map_mc_fit_err)?;
+                model_1t = Some(m);
+                Ok(())
+            })?
+        } else {
+            let rel = S10CenteredChannelRelabeler::<false>::new(&targets, n_rows, dim);
+            time_median_ms(0, repeats, || {
+                let m = builder_1t
+                    .fit_quantized_with_pool(
+                        &qds,
+                        &mappers,
+                        &rule,
+                        &rel,
+                        &estimator,
+                        &(),
+                        None,
+                        None,
+                        pool_1t,
+                    )
+                    .map_err(map_mc_fit_err)?;
+                model_1t = Some(m);
+                Ok(())
+            })?
+        };
+
+        let fit_nt_ms = if node_invariant {
+            let rel = S10CenteredChannelRelabeler::<true>::new(&targets, n_rows, dim);
+            time_median_ms(1, repeats, || {
+                let m = builder_nt
+                    .fit_quantized_with_pool(
+                        &qds,
+                        &mappers,
+                        &rule,
+                        &rel,
+                        &estimator,
+                        &(),
+                        None,
+                        None,
+                        pool_nt,
+                    )
+                    .map_err(map_mc_fit_err)?;
+                model_nt = Some(m);
+                Ok(())
+            })?
+        } else {
+            let rel = S10CenteredChannelRelabeler::<false>::new(&targets, n_rows, dim);
+            time_median_ms(1, repeats, || {
+                let m = builder_nt
+                    .fit_quantized_with_pool(
+                        &qds,
+                        &mappers,
+                        &rule,
+                        &rel,
+                        &estimator,
+                        &(),
+                        None,
+                        None,
+                        pool_nt,
+                    )
+                    .map_err(map_mc_fit_err)?;
+                model_nt = Some(m);
+                Ok(())
+            })?
+        };
+
+        let m1 = model_1t.ok_or_else(|| ArborError::InvalidData {
+            context: "complex_bench::s10_multichannel",
+            reason: "missing 1T model".to_string(),
+        })?;
+        let mnt = model_nt.ok_or_else(|| ArborError::InvalidData {
+            context: "complex_bench::s10_multichannel",
+            reason: "missing NT model".to_string(),
+        })?;
+
+        let mut pred_1t = vec![0.0_f64; n_eval * dim];
+        let mut pred_nt = vec![0.0_f64; n_eval * dim];
+        let predict_1t_ms = time_median_ms(1, repeats, || {
+            m1.predict_block_seq_into(RowBlockView::from(rm_ev), &mut pred_1t)?;
+            black_box(&pred_1t);
+            Ok(())
+        })?;
+        let predict_nt_ms = time_median_ms(1, repeats, || {
+            mnt.predict_block_into(RowBlockView::from(rm_ev), &mut pred_nt, pool_nt)?;
+            black_box(&pred_nt);
+            Ok(())
+        })?;
+
+        let zero_ulp_1t_vs_nt = mnt.ensemble().num_outputs() == dim
+            && assert_f64_slice_bit_exact("complex_bench::s10_mc_pred", &pred_1t, &pred_nt).is_ok();
+
+        multichannel_forests.push(S10MultiChannelForestEntry {
+            case_id: case_id.to_string(),
+            num_channels: dim,
+            leaf_vector_dim: dim,
+            node_invariant,
+            fit_1t_ms,
+            fit_nt_ms,
+            fit_scaling: safe_ratio(fit_1t_ms, fit_nt_ms),
+            predict_1t_ms,
+            predict_nt_ms,
+            zero_ulp_1t_vs_nt,
+            pred_checksum: checksum_f64_bits(&pred_nt),
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 2: Standalone L0 Primitives Throughput (`1T` & `NT`, `0`-ULP)
+    // ------------------------------------------------------------------------
+    // Construct a mixed quantized dataset containing DenseU4 (f0), DenseU8 (f1),
+    // SparseU8 (f2), and EFB BundledDenseU8 (f3..f6).
+    let l0_cols = 7usize;
+    let mut l0_x = vec![0.0_f32; l0_n_rows * l0_cols];
+    let mut l0_rng = Xoshiro256PlusPlus::from_seed(seed ^ 0x5A20);
+    for r in 0..l0_n_rows {
+        let base = r * l0_cols;
+        // f0: low-cardinality DenseU4 (12 discrete values)
+        l0_x[base] = (r % 12) as f32;
+        // f1: dense continuous DenseU8 (255 bins)
+        l0_x[base + 1] = ((l0_rng.next_f64() - 0.5) * 100.0) as f32;
+        // f2: ~5% non-zero SparseU8
+        l0_x[base + 2] = if r % 20 == 0 {
+            (1.0 + l0_rng.next_f64() * 20.0) as f32
+        } else {
+            0.0
+        };
+        // f3..f6: 4 mutually-exclusive sparse indicators bundled by EFB into BundledDenseU8
+        let slot = r % 16;
+        l0_x[base + 3] = if slot == 1 { (1 + (r % 7)) as f32 } else { 0.0 };
+        l0_x[base + 4] = if slot == 2 { (1 + (r % 7)) as f32 } else { 0.0 };
+        l0_x[base + 5] = if slot == 3 { (1 + (r % 7)) as f32 } else { 0.0 };
+        l0_x[base + 6] = if slot == 4 { (1 + (r % 7)) as f32 } else { 0.0 };
+    }
+    let l0_rm = RowMajorView::try_new(&l0_x, l0_n_rows, l0_cols)?;
+    let l0_kinds = vec![FeatureKind::Numerical; l0_cols];
+    let l0_binning = BinningConfig::default().with_efb(true);
+    let (l0_qds, _) = QuantizedDataset::from_block(
+        RowBlockView::from(l0_rm),
+        &l0_kinds,
+        &l0_binning,
+        &det_cfg,
+        pool_nt,
+    )?;
+
+    // Build sorted active row indices of length `l0_query_rows` (every 2nd row).
+    let query_rows: Vec<u32> = (0..l0_query_rows)
+        .map(|i| ((i * 2) % l0_n_rows) as u32)
+        .collect();
+    let mut l0_values = vec![0.0_f64; l0_n_rows];
+    let mut l0_weights = vec![0.0_f64; l0_n_rows];
+    for r in 0..l0_n_rows {
+        l0_values[r] = (l0_rng.next_f64() - 0.5) * 20.0;
+        l0_weights[r] = 0.25 + l0_rng.next_f64() * 2.0;
+    }
+
+    let n_threads = pool_nt.num_threads();
+    let l0_tasks = n_threads.max(4);
+    let total_rows_per_pass = l0_tasks * l0_query_rows;
+    let mut l0_primitives = Vec::with_capacity(8);
+
+    // 2a. `decode_feature_rows_into` across DenseU4, DenseU8, SparseU8, and EFB Bundled feature.
+    for &(op_id, feat_idx) in &[
+        ("decode-dense-u4", 0usize),
+        ("decode-dense-u8", 1usize),
+        ("decode-sparse-u8", 2usize),
+        ("decode-efb-subfeat", 3usize),
+    ] {
+        let mut out_1t = vec![0u16; l0_query_rows];
+        let time_1t_ms = time_median_ms(1, repeats, || {
+            for _ in 0..l0_tasks {
+                l0_qds.decode_feature_rows_into(feat_idx, &query_rows, &mut out_1t)?;
+            }
+            black_box(&out_1t);
+            Ok(())
+        })?;
+
+        let worker_bufs: Vec<Mutex<Vec<u16>>> = (0..n_threads)
+            .map(|_| Mutex::new(vec![0u16; l0_query_rows]))
+            .collect();
+        let err_slot: Mutex<Option<ArborError>> = Mutex::new(None);
+        let time_nt_ms = time_median_ms(1, repeats, || {
+            pool_nt.broadcast(|tid, active| {
+                let start = (tid * l0_tasks) / active;
+                let end = ((tid + 1) * l0_tasks) / active;
+                if start >= end {
+                    return;
+                }
+                let mut buf = worker_bufs[tid].lock().unwrap_or_else(|e| e.into_inner());
+                for _ in start..end {
+                    if let Err(err) =
+                        l0_qds.decode_feature_rows_into(feat_idx, &query_rows, &mut buf)
+                    {
+                        let mut guard = err_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.is_none() {
+                            *guard = Some(err);
+                        }
+                        break;
+                    }
+                }
+                black_box(&*buf);
+            });
+            if let Some(err) = err_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                return Err(err);
+            }
+            Ok(())
+        })?;
+
+        let nt_first = worker_bufs[0]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let zero_ulp_exact = out_1t == nt_first;
+        let out_u32: Vec<u32> = out_1t.iter().map(|&b| u32::from(b)).collect();
+        let rows_m = (total_rows_per_pass as f64) / 1e6;
+        l0_primitives.push(S10L0PrimitiveEntry {
+            op_id: op_id.to_string(),
+            total_rows_per_pass,
+            scalar_1t_ms: None,
+            time_1t_ms,
+            time_nt_ms,
+            throughput_1t_mrows_per_sec: safe_ratio(rows_m, time_1t_ms / 1_000.0),
+            throughput_nt_mrows_per_sec: safe_ratio(rows_m, time_nt_ms / 1_000.0),
+            scaling_speedup: safe_ratio(time_1t_ms, time_nt_ms),
+            zero_ulp_exact,
+            checksum: checksum_u32(&out_u32),
+        });
+    }
+
+    // 2b. `partition_indices_into` on DenseU8 (f1) and EFB sub-feature (f3).
+    for &(op_id, feat_idx) in &[
+        ("partition-dense-u8", 1usize),
+        ("partition-efb-subfeat", 3usize),
+    ] {
+        let pcol = l0_qds.partition_column(feat_idx)?;
+        let meta = l0_qds.column_meta(feat_idx)?;
+        let thresh = (meta.num_non_missing_bins() / 2).max(1) - 1;
+        let decision = SplitDecision {
+            kind: SplitKind::Numerical { threshold: thresh },
+            missing_bin: meta.missing_bin.filter(|_| meta.has_missing),
+            default_left: true,
+        };
+
+        let mut sc_l = vec![0u32; l0_query_rows];
+        let mut sc_r = vec![0u32; l0_query_rows];
+        let mut sc_counts = (0usize, 0usize);
+        let scalar_1t_ms = time_median_ms(1, repeats, || {
+            for _ in 0..l0_tasks {
+                sc_counts = partition_indices_into(
+                    &query_rows,
+                    pcol,
+                    decision,
+                    &mut sc_l,
+                    &mut sc_r,
+                    PartitionBackend::Scalar,
+                )?;
+            }
+            black_box(&sc_l[..sc_counts.0]);
+            black_box(&sc_r[..sc_counts.1]);
+            Ok(())
+        })?;
+
+        let mut auto_l = vec![0u32; l0_query_rows];
+        let mut auto_r = vec![0u32; l0_query_rows];
+        let mut auto_counts = (0usize, 0usize);
+        let time_1t_ms = time_median_ms(1, repeats, || {
+            for _ in 0..l0_tasks {
+                auto_counts = partition_indices_into(
+                    &query_rows,
+                    pcol,
+                    decision,
+                    &mut auto_l,
+                    &mut auto_r,
+                    PartitionBackend::Auto,
+                )?;
+            }
+            black_box(&auto_l[..auto_counts.0]);
+            black_box(&auto_r[..auto_counts.1]);
+            Ok(())
+        })?;
+
+        type PartitionWorkerSlot = (Vec<u32>, Vec<u32>, (usize, usize));
+        let worker_bufs: Vec<Mutex<PartitionWorkerSlot>> = (0..n_threads)
+            .map(|_| Mutex::new((vec![0u32; l0_query_rows], vec![0u32; l0_query_rows], (0, 0))))
+            .collect();
+        let err_slot: Mutex<Option<ArborError>> = Mutex::new(None);
+        let time_nt_ms = time_median_ms(1, repeats, || {
+            pool_nt.broadcast(|tid, active| {
+                let start = (tid * l0_tasks) / active;
+                let end = ((tid + 1) * l0_tasks) / active;
+                if start >= end {
+                    return;
+                }
+                let mut guard = worker_bufs[tid].lock().unwrap_or_else(|e| e.into_inner());
+                let (ref mut wl, ref mut wr, ref mut wc) = *guard;
+                for _ in start..end {
+                    match partition_indices_into(
+                        &query_rows,
+                        pcol,
+                        decision,
+                        wl,
+                        wr,
+                        PartitionBackend::Auto,
+                    ) {
+                        Ok(cnt) => *wc = cnt,
+                        Err(err) => {
+                            let mut eg = err_slot.lock().unwrap_or_else(|e| e.into_inner());
+                            if eg.is_none() {
+                                *eg = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                }
+                black_box(&wl[..wc.0]);
+                black_box(&wr[..wc.1]);
+            });
+            if let Some(err) = err_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                return Err(err);
+            }
+            Ok(())
+        })?;
+
+        let (cnt_l, cnt_r) =
+            count_split_indices(&query_rows, pcol, decision, PartitionBackend::Auto)?;
+        let nt_guard = worker_bufs[0].lock().unwrap_or_else(|e| e.into_inner());
+        let exact = sc_counts == auto_counts
+            && auto_counts == (cnt_l, cnt_r)
+            && auto_counts == nt_guard.2
+            && sc_l[..sc_counts.0] == auto_l[..auto_counts.0]
+            && sc_r[..sc_counts.1] == auto_r[..auto_counts.1]
+            && auto_l[..auto_counts.0] == nt_guard.0[..nt_guard.2.0]
+            && auto_r[..auto_counts.1] == nt_guard.1[..nt_guard.2.1];
+        drop(nt_guard);
+
+        let mut combined = Vec::with_capacity(l0_query_rows);
+        combined.extend_from_slice(&auto_l[..auto_counts.0]);
+        combined.extend_from_slice(&auto_r[..auto_counts.1]);
+        let rows_m = (total_rows_per_pass as f64) / 1e6;
+        l0_primitives.push(S10L0PrimitiveEntry {
+            op_id: op_id.to_string(),
+            total_rows_per_pass,
+            scalar_1t_ms: Some(scalar_1t_ms),
+            time_1t_ms,
+            time_nt_ms,
+            throughput_1t_mrows_per_sec: safe_ratio(rows_m, time_1t_ms / 1_000.0),
+            throughput_nt_mrows_per_sec: safe_ratio(rows_m, time_nt_ms / 1_000.0),
+            scaling_speedup: safe_ratio(time_1t_ms, time_nt_ms),
+            zero_ulp_exact: exact,
+            checksum: checksum_u32(&combined),
+        });
+    }
+
+    // 2c. `accumulate_split_stats_f64` (unweighted & weighted) on DenseU8 (f1).
+    {
+        let pcol = l0_qds.partition_column(1)?;
+        let meta = l0_qds.column_meta(1)?;
+        let thresh = (meta.num_non_missing_bins() / 2).max(1) - 1;
+        let decision = SplitDecision {
+            kind: SplitKind::Numerical { threshold: thresh },
+            missing_bin: meta.missing_bin.filter(|_| meta.has_missing),
+            default_left: true,
+        };
+
+        for &(op_id, use_weights) in &[
+            ("split-stats-unweighted", false),
+            ("split-stats-weighted", true),
+        ] {
+            let weights_opt = if use_weights {
+                Some(l0_weights.as_slice())
+            } else {
+                None
+            };
+            let mut sc_stat = SplitSufficientStatsF64::default();
+            let scalar_1t_ms = time_median_ms(1, repeats, || {
+                for _ in 0..l0_tasks {
+                    sc_stat = accumulate_split_stats_f64(
+                        &query_rows,
+                        &l0_values,
+                        weights_opt,
+                        pcol,
+                        decision,
+                        KernelBackend::Scalar,
+                    )?;
+                }
+                black_box(sc_stat);
+                Ok(())
+            })?;
+
+            let mut auto_stat = SplitSufficientStatsF64::default();
+            let time_1t_ms = time_median_ms(1, repeats, || {
+                for _ in 0..l0_tasks {
+                    auto_stat = accumulate_split_stats_f64(
+                        &query_rows,
+                        &l0_values,
+                        weights_opt,
+                        pcol,
+                        decision,
+                        KernelBackend::Auto,
+                    )?;
+                }
+                black_box(auto_stat);
+                Ok(())
+            })?;
+
+            let worker_stats: Vec<Mutex<SplitSufficientStatsF64>> = (0..n_threads)
+                .map(|_| Mutex::new(SplitSufficientStatsF64::default()))
+                .collect();
+            let err_slot: Mutex<Option<ArborError>> = Mutex::new(None);
+            let time_nt_ms = time_median_ms(1, repeats, || {
+                pool_nt.broadcast(|tid, active| {
+                    let start = (tid * l0_tasks) / active;
+                    let end = ((tid + 1) * l0_tasks) / active;
+                    if start >= end {
+                        return;
+                    }
+                    let mut last = SplitSufficientStatsF64::default();
+                    for _ in start..end {
+                        match accumulate_split_stats_f64(
+                            &query_rows,
+                            &l0_values,
+                            weights_opt,
+                            pcol,
+                            decision,
+                            KernelBackend::Auto,
+                        ) {
+                            Ok(st) => last = st,
+                            Err(err) => {
+                                let mut eg = err_slot.lock().unwrap_or_else(|e| e.into_inner());
+                                if eg.is_none() {
+                                    *eg = Some(err);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    *worker_stats[tid].lock().unwrap_or_else(|e| e.into_inner()) = last;
+                    black_box(last);
+                });
+                if let Some(err) = err_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    return Err(err);
+                }
+                Ok(())
+            })?;
+
+            let nt_stat = *worker_stats[0].lock().unwrap_or_else(|e| e.into_inner());
+            let pack = |st: SplitSufficientStatsF64| -> [f64; 6] {
+                [
+                    f64::from(st.left_count),
+                    st.left_sum_w,
+                    st.left_sum_wy,
+                    f64::from(st.right_count),
+                    st.right_sum_w,
+                    st.right_sum_wy,
+                ]
+            };
+            let sc_v = pack(sc_stat);
+            let auto_v = pack(auto_stat);
+            let nt_v = pack(nt_stat);
+            let exact = assert_f64_slice_bit_exact("s10_stats_sc", &sc_v, &auto_v).is_ok()
+                && assert_f64_slice_bit_exact("s10_stats_nt", &auto_v, &nt_v).is_ok();
+            let rows_m = (total_rows_per_pass as f64) / 1e6;
+            l0_primitives.push(S10L0PrimitiveEntry {
+                op_id: op_id.to_string(),
+                total_rows_per_pass,
+                scalar_1t_ms: Some(scalar_1t_ms),
+                time_1t_ms,
+                time_nt_ms,
+                throughput_1t_mrows_per_sec: safe_ratio(rows_m, time_1t_ms / 1_000.0),
+                throughput_nt_mrows_per_sec: safe_ratio(rows_m, time_nt_ms / 1_000.0),
+                scaling_speedup: safe_ratio(time_1t_ms, time_nt_ms),
+                zero_ulp_exact: exact,
+                checksum: checksum_f64_bits(&auto_v),
+            });
+        }
+    }
+
+    Ok(S10ExtensibleReport {
+        n_rows,
+        n_cols,
+        n_trees,
+        n_eval,
+        l0_n_rows,
+        l0_query_rows,
+        l0_tasks,
+        multichannel_forests,
+        l0_primitives,
+    })
+}
+
+// ============================================================================
 // Public Runner & Markdown Renderer
 // ============================================================================
 
-/// Executes the Host-Load Pre-Flight Gate followed by all selected `S1`–`S8` complex scenarios.
+/// Executes the Host-Load Pre-Flight Gate followed by all selected `S1`–`S10` complex scenarios.
 pub fn run_complex_bench(cfg: &ComplexBenchConfig) -> arborsum::Result<ComplexBenchReport> {
     let topology = CpuTopology::detect();
     let effective_threads = cfg.validate(&topology)?;
@@ -4506,6 +5848,29 @@ pub fn run_complex_bench(cfg: &ComplexBenchConfig) -> arborsum::Result<ComplexBe
         None
     };
 
+    let s9_parallel_reuse = if cfg.includes(ComplexScenario::S9) {
+        Some(run_s9_parallel_reuse(
+            effective_scale,
+            repeats,
+            cfg.seed,
+            effective_threads,
+        )?)
+    } else {
+        None
+    };
+
+    let s10_extensible = if cfg.includes(ComplexScenario::S10) {
+        Some(run_s10_extensible(
+            effective_scale,
+            repeats,
+            cfg.seed,
+            &pool_1t,
+            &pool_nt,
+        )?)
+    } else {
+        None
+    };
+
     Ok(ComplexBenchReport {
         arborsum_version: arborsum::VERSION.to_string(),
         scale: effective_scale.slug().to_string(),
@@ -4534,6 +5899,8 @@ pub fn run_complex_bench(cfg: &ComplexBenchConfig) -> arborsum::Result<ComplexBe
         s6_shap,
         s7_pipeline,
         s8_cross_isa,
+        s9_parallel_reuse,
+        s10_extensible,
     })
 }
 
@@ -4965,6 +6332,133 @@ pub fn render_complex_bench_markdown(report: &ComplexBenchReport) -> String {
         let _ = writeln!(out);
     }
 
+    if let Some(s9) = &report.s9_parallel_reuse {
+        let _ = writeln!(
+            out,
+            "## S9: Cached-Pool Reuse, Crossovers & Outer-Rayon K-Fold (`P = {}`, `{}T`, `threads = {}`, `rayon = {}`)",
+            s9.n_cols, s9.num_trees, s9.threads, s9.rayon_feature_enabled
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "| Batch N | Pred Par? | Pred Cold (ms) | Pred Warm (ms) | Cold/Warm | Pred 0-ULP | SHAP Par? | SHAP Cold (ms) | SHAP Warm (ms) | Cold/Warm | SHAP 0-ULP |"
+        );
+        let _ = writeln!(
+            out,
+            "| ---: | :---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: | ---: | :---: |"
+        );
+        for e in &s9.reuse_sweep {
+            let _ = writeln!(
+                out,
+                "| {} | `{}` | {:.4} | {:.4} | {:.2}x | `{}` | `{}` | {:.4} | {:.4} | {:.2}x | `{}` |",
+                e.batch_size,
+                e.predict_would_parallelize,
+                e.predict_cold_ms,
+                e.predict_warm_ms,
+                e.predict_cold_vs_warm_ratio,
+                e.predict_zero_ulp_vs_seq,
+                e.explain_would_parallelize,
+                e.explain_cold_ms,
+                e.explain_warm_ms,
+                e.explain_cold_vs_warm_ratio,
+                e.explain_zero_ulp_vs_seq
+            );
+        }
+        let _ = writeln!(out);
+        if let Some(kf) = &s9.rayon_kfold {
+            let _ = writeln!(
+                out,
+                "- **Outer `rayon::par_iter` {k}-Fold Cross-Fitting** (`{n} x {p}`, `{t}T`, `{sr}` SHAP rows/fold): Seq `1T` = `{s1:.2} ms` · Rayon Par = `{sp:.2} ms` · Wall Scaling = **`{sc:.2}x`** · 0-ULP vs `1T` = `{z}` · Pred Checksum = `{pc}` · SHAP Checksum = `{sc_hex}`",
+                k = kf.k_folds,
+                n = kf.n_rows,
+                p = kf.n_cols,
+                t = kf.n_estimators,
+                sr = kf.shap_rows_per_fold,
+                s1 = kf.seq_1t_ms,
+                sp = kf.rayon_par_ms,
+                sc = kf.wall_scaling,
+                z = kf.zero_ulp_vs_seq_1t,
+                pc = kf.pred_checksum,
+                sc_hex = kf.shap_checksum
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "- *Outer `rayon::par_iter` K-fold cross-fitting skipped (rebuild with `--features arborsum-bench/rayon` to enable).*"
+            );
+        }
+        let _ = writeln!(out);
+    }
+
+    if let Some(s10) = &report.s10_extensible {
+        let _ = writeln!(
+            out,
+            "## S10: Extensible Multi-Channel Vector-Leaf Forests & L0 Primitives (`{} x {}`, `{} trees`, `{} eval`)",
+            s10.n_rows, s10.n_cols, s10.n_trees, s10.n_eval
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "| Case | C | dim | Invariant | Fit 1T (ms) | Fit NT (ms) | Fit Scaling | Pred 1T (ms) | Pred NT (ms) | 0-ULP | Checksum |"
+        );
+        let _ = writeln!(
+            out,
+            "| :--- | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |"
+        );
+        for e in &s10.multichannel_forests {
+            let _ = writeln!(
+                out,
+                "| `{}` | {} | {} | `{}` | {:.2} | {:.2} | {:.2}x | {:.3} | {:.3} | `{}` | `{}` |",
+                e.case_id,
+                e.num_channels,
+                e.leaf_vector_dim,
+                e.node_invariant,
+                e.fit_1t_ms,
+                e.fit_nt_ms,
+                e.fit_scaling,
+                e.predict_1t_ms,
+                e.predict_nt_ms,
+                e.zero_ulp_1t_vs_nt,
+                e.pred_checksum
+            );
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "- **Standalone L0 Primitives** (`{} rows`, `{} query rows x {} tasks`):",
+            s10.l0_n_rows, s10.l0_query_rows, s10.l0_tasks
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "| L0 Primitive | Rows/Pass | Scalar 1T (ms) | Auto 1T (ms) | Auto NT (ms) | 1T Mrows/s | NT Mrows/s | Scaling | 0-ULP | Checksum |"
+        );
+        let _ = writeln!(
+            out,
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |"
+        );
+        for op in &s10.l0_primitives {
+            let sc = op
+                .scalar_1t_ms
+                .map_or_else(|| "-".to_string(), |v| format!("{v:.3}"));
+            let _ = writeln!(
+                out,
+                "| `{}` | {} | {} | {:.3} | {:.3} | {:.1} | {:.1} | {:.2}x | `{}` | `{}` |",
+                op.op_id,
+                op.total_rows_per_pass,
+                sc,
+                op.time_1t_ms,
+                op.time_nt_ms,
+                op.throughput_1t_mrows_per_sec,
+                op.throughput_nt_mrows_per_sec,
+                op.scaling_speedup,
+                op.zero_ulp_exact,
+                op.checksum
+            );
+        }
+        let _ = writeln!(out);
+    }
+
     out
 }
 
@@ -5080,8 +6574,13 @@ sample=9.7500
             ]
         );
         assert_eq!(
-            parse_scenario_filter("s3-transcendental-objectives,shap").unwrap(),
-            vec![ComplexScenario::S3, ComplexScenario::S6]
+            parse_scenario_filter("s3-transcendental-objectives,shap,s9,extensible").unwrap(),
+            vec![
+                ComplexScenario::S3,
+                ComplexScenario::S6,
+                ComplexScenario::S9,
+                ComplexScenario::S10
+            ]
         );
         assert!(parse_scenario_filter("s99").is_err());
         assert!(parse_scenario_filter("s1,,s2").is_err());
@@ -5212,16 +6711,44 @@ sample=9.7500
         assert!(s8.all_internal_zero_ulp);
         assert_eq!(s8.canaries.len(), 5);
 
+        let s9 = report.s9_parallel_reuse.as_ref().expect("S9 present");
+        assert_eq!(s9.reuse_sweep.len(), 4);
+        assert!(
+            s9.reuse_sweep
+                .iter()
+                .all(|e| e.predict_zero_ulp_vs_seq && e.explain_zero_ulp_vs_seq)
+        );
+        #[cfg(feature = "rayon")]
+        {
+            let kf = s9.rayon_kfold.as_ref().expect("S9 rayon_kfold present");
+            assert!(kf.zero_ulp_vs_seq_1t);
+            assert!(kf.wall_scaling > 0.0);
+        }
+        #[cfg(not(feature = "rayon"))]
+        {
+            assert!(s9.rayon_kfold.is_none());
+        }
+
+        let s10 = report.s10_extensible.as_ref().expect("S10 present");
+        assert_eq!(s10.multichannel_forests.len(), 3);
+        assert!(s10.multichannel_forests.iter().all(|e| e.zero_ulp_1t_vs_nt));
+        assert_eq!(s10.l0_primitives.len(), 8);
+        assert!(s10.l0_primitives.iter().all(|op| op.zero_ulp_exact));
+
         let json = serde_json::to_string_pretty(&report).expect("serialize ComplexBenchReport");
         let roundtrip: ComplexBenchReport =
             serde_json::from_str(&json).expect("deserialize ComplexBenchReport");
         assert_eq!(roundtrip.s8_cross_isa, report.s8_cross_isa);
+        assert_eq!(roundtrip.s9_parallel_reuse, report.s9_parallel_reuse);
+        assert_eq!(roundtrip.s10_extensible, report.s10_extensible);
 
         let md = render_complex_bench_markdown(&report);
         assert!(md.contains("bench-complex"));
         assert!(md.contains("Valid for A/B:** `false`"));
         assert!(md.contains("## S1:"));
         assert!(md.contains("## S8:"));
+        assert!(md.contains("## S9:"));
+        assert!(md.contains("## S10:"));
 
         // OSS hygiene check: zero machine-local paths leaked in JSON or Markdown.
         for text in [&json, &md] {
