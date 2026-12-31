@@ -49,6 +49,8 @@ Every benchmark number in this document is measured directly from quiet, seriali
   - `258f2bf` (Wave-5B AVX-512 core kernels, `ls 0.1.5`): `avg = 2.9%`, `max = 3.3%`, `free RAM = 20.44 GiB`
   - `c9be954` (Wave-6D Roofline breakthroughs, `ls 0.1.5`): `avg = 4.7%`, `max = 7.5%`, `free RAM = 20.01 GiB`
   - `c9be954` + `LinearSpan 0.1.6` (`78883e6`, quiet `s4,s5,s6,s8` A/B): pre-run `avg = 3.5%`, `max = 3.7%`, `free RAM = 19.01 GiB`; post-run `avg = 5.3%`
+  - `92345ec` (post-Wave-6D baseline, `ls 0.1.6`): `avg = 3.6%`, `max = 3.6%`, `free RAM = 15.77 GiB`
+  - `8f90980` (`#21`/`#25`/`#26`/`#27` + `S9`/`S10`, `ls 0.1.6`, `--features arborsum-bench/rayon`): `avg = 4.7%`, `max = 5.6%`, `free RAM = 15.53 GiB`
 
 ### 2.1 `bench-complex --scale standard` Progression (`5d10812` → `258f2bf` → `c9be954`, `LinearSpan 0.1.5`)
 
@@ -92,6 +94,71 @@ All `5/5` S8 cross-ISA determinism canaries and all `64/64` checksums are **`100
 | **S6** `oblivious-vl-k7-pd` | NT (`256r × 32t`) | `2.73 ms` (`10.68 µs/r`) | **`2.21 ms` (`8.62 µs/r`)** | **`1.24×`** |
 | **S6** `interactions-p32` | NT (`64r, P=32`) | `0.51 ms` (`7.90 µs/r`) | **`0.48 ms` (`7.52 µs/r`)** | **`1.06×`** |
 
+### 2.3 Quiet-Host `#21` / `#25` / `#26` / `#27` Progression (`92345ec` → `8f90980`, `LinearSpan 0.1.6`)
+
+Verified quiet-host `--release` runs (`16T`, `repeats = 3`, `valid_for_ab = true`, `LinearSpan 0.1.6`) comparing post-Wave-6D baseline `92345ec` (`avg CPU = 3.6%`, `free RAM = 15.77 GiB`) against `8f90980` (`avg CPU = 4.7%`, `max CPU = 5.6%`, `free RAM = 15.53 GiB`). All **`5/5` S8 cross-ISA determinism canaries match bit-for-bit (`0`-ULP)**.
+
+#### Key `bench-v02` Kernel & `S1`–`S8` Complex-Scenario Deltas (`92345ec` → `8f90980`, `ls 0.1.6`)
+
+| Suite / Scenario | Case / Metric | `92345ec` (`ls 0.1.6`) | `8f90980` (`ls 0.1.6`) | Speedup / Note |
+| :--- | :--- | ---: | ---: | :--- |
+| **`bench-v02` 2e** | `predict_block_into` `row-major-f32` (`32768 × 32`, `64t`) `1T / NT` | `6.702 / 2.143 ms` (`3.13×`) | **`6.201 / 0.628 ms`** (**`9.87×`**) | **`3.41×` faster NT** (ZMM `16×16` transpose + pure-`cm_buf` gather) |
+| **`bench-v02` 2e** | `predict_block_into` `col-major-f32-strided` `1T / NT` | `7.014 / 0.892 ms` (`7.86×`) | **`6.440 / 0.650 ms`** (**`9.91×`**) | **`1.37×` faster NT** |
+| **`bench-v02` 2e** | `predict_block_into` `row-major-f64` `1T / NT` | `11.461 / 1.980 ms` (`5.79×`) | **`11.394 / 1.465 ms`** (**`7.78×`**) | **`1.35×` faster NT** |
+| **`bench-v02` 2a** | `scan_unconstrained_numerical_split` `k=255` (`64` feats) `NT` | `147.5 ns/f` | **`82.5 ns/f`** | **`1.79×` faster NT** |
+| **S1** `300k × 256` | `16T det` / `16T nondet` (`nondet/det` ratio) | `2202.1 / 2208.4 ms` (`1.003×`) | `2310.7 / 2276.6 ms` (**`0.985×`**) | `nondet` beats `det` at `16T`; `0`-ULP `1T == NT` `det` |
+| **S2** `k20-flattree-vl` | `1T` / `NT det` (`vs separate-trees`) | `848.35 / 189.63 ms` | **`861.27 / 188.72 ms`** | `6.40×` vs `separate-trees`; `K_TILE = 4` L1d tile active |
+| **S3** `normal-nll-flat-sep` | Fit `NT` | `147.46 ms` | **`130.89 ms`** | **`1.13×` faster** (non-fractional L2 row-tiling guard) |
+| **S3** `normal-nll-oblivious-vl` | Pred `NT` | `0.88 ms` | **`0.35 ms`** | **`2.51×` faster** (SMT-aware tiling gate) |
+| **S4** `et-d12` / `et-d16` | Fit `NT` / Pred RM `NT` | `22.23 / 0.40 ms` | **`18.22 / 0.33 ms`** | **`1.22×` / `1.21×` faster** |
+| **S4** `rf-mc-k3` / `rf-mc-k7` | Fit `NT` | `27.29 / 39.61 ms` | **`25.66 / 37.12 ms`** | **`1.06×` / `1.07×`** (inline OOB `add_probs_in_place`) |
+| **S4** `histogram-custom-mse` | Fit `NT` | `16.85 ms` | **`15.01 ms`** | **`1.12×` faster** (`7.74×` scaling) |
+| **S5** `flat-d6` | `B=32` / `B=100k NT` | `7.4 µs / 2.592 ms` | **`6.7 µs / 1.925 ms`** (`52.0 Mr/s`) | **`1.10×` / `1.35×` faster** |
+| **S5** `oblivious-d6` | `B=100k NT` | `2.362 ms` | **`1.907 ms`** (`52.5 Mr/s`) | **`1.24×` faster** |
+| **S5** `oblivious-d6-vl-k7` | `B=100k NT` | `3.051 ms` | **`1.941 ms`** (`51.5 Mr/s`) | **`1.57×` faster** |
+| **S6** `interventional-bg64` | `NT` (`µs/row`) | `1.73 ms` (`6.78`) | **`1.12 ms` (`4.39`)** | **`1.54×` faster** (`7.48×` scaling) |
+| **S8** Cross-ISA Canaries | `5/5` `0`-ULP Digests | `5/5 PASS` | **`5/5 PASS` (exact)** | Bit-identical to `92345ec` |
+
+#### S9: Cached-Pool Reuse, Small-Work Crossovers & Outer-Rayon 8-Fold Cross-Fitting (`#26`, `8f90980`, `ls 0.1.6`)
+
+`P = 32`, `32` trees, `16T` (`repeats = 3`). Small batches (`N ∈ {100, 500}`) bypass pool acquisition completely (`would_parallelize_predict == false`), while warm cache reuse eliminates OS thread creation latency at crossover batches (`2.35×` predict at `N = 2000`, `3.55×` SHAP at `N = 100`):
+
+| Batch `N` | Pred `Par?` | Pred Cold / Warm (ms) | Warm Speedup | SHAP `Par?` | SHAP Cold / Warm (ms) | Warm Speedup | `0`-ULP vs `*_seq_into` |
+| ---: | :---: | :---: | ---: | :---: | :---: | ---: | :---: |
+| `100` | `false` | `0.0154 / 0.0131` | `1.17×` | `true` | `0.4965 / 0.1400` | **`3.55×`** | **`true`** |
+| `500` | `false` | `0.0657 / 0.0607` | `1.08×` | `true` | `0.8526 / 0.5688` | **`1.50×`** | **`true`** |
+| `2000` | `true` | `0.3676 / 0.1566` | **`2.35×`** | `true` | `2.5975 / 2.9810` | `0.87×` | **`true`** |
+| `10000` | `true` | `0.7389 / 0.4859` | **`1.52×`** | `true` | `10.923 / 10.724` | `1.02×` | **`true`** |
+
+- **Outer `rayon::par_iter` 8-Fold Cross-Fitting** (`4096 × 24`, `16T`, `64` SHAP rows/fold; `GbdtBooster::fit` + `predict_block` + `TreeShapExplainer::explain_block`): Sequential `1T = 994.70 ms` → Outer Rayon Parallel = **`149.68 ms`** (**`6.65×`** wall-clock scaling on 8 physical cores), **`0`-ULP vs `1T` = `true`** (`pred = 076ddf4afc4c8c1d`, `shap = 12d45443ebb43cb6`).
+
+#### S10: Extensible Multi-Channel Vector-Leaf Forests & Standalone L0 Primitives (`#21`/`#27`, `8f90980`, `ls 0.1.6`)
+
+**`MultiChannelCustomForestBuilder` (`8000 × 32`, `32` trees, `max_depth = 8`, `2000` eval rows, `16T`):**
+
+| Case | `C` | `dim` | `IS_NODE_INVARIANT` | Fit `1T / NT` (ms) | Scaling | Pred `NT` (ms) | `0`-ULP (`1T == NT`) |
+| :--- | ---: | ---: | :---: | :---: | ---: | ---: | :---: |
+| `mc-c2-dim2-inv` | `2` | `2` | `true` | `112.42 / 17.60` | **`6.39×`** | `0.458` | **`true`** |
+| `mc-c8-dim8-inv` | `8` | `8` | `true` | `159.61 / 22.63` | **`7.05×`** | `0.433` | **`true`** |
+| `mc-c8-dim8-node-dep` | `8` | `8` | `false` | `172.15 / 23.18` | **`7.43×`** | `0.440` | **`true`** |
+
+*(Scaling `C = 2 → 8` (`4×` channels & leaf vector width) increases fit cost by only `1.29–1.42×` via unmasked AVX-512 width-decomposed `8 × f64` accumulation; `IS_NODE_INVARIANT = true` guarded sibling subtraction saves `~7.3%` `1T` CPU work at `C = 8`.)*
+
+**Standalone L0 Primitives (`65536` rows, `32768` query rows × `16` tasks = `524,288` rows/pass, `16T`):**
+
+| L0 Primitive | Scalar `1T` (ms) | `1T / NT` (ms) | `NT` Throughput (Mrows/s) | Scaling | `0`-ULP |
+| :--- | ---: | :---: | ---: | ---: | :---: |
+| `decode-dense-u4` | `-` | `0.484 / 0.093` | **`5,643.6`** | **`5.21×`** | **`true`** |
+| `decode-dense-u8` | `-` | `0.348 / 0.044` | **`11,861.7`** | **`7.87×`** | **`true`** |
+| `decode-sparse-u8` | `-` | `0.492 / 0.116` | **`4,539.3`** | **`4.26×`** | **`true`** |
+| `decode-efb-subfeat` | `-` | `0.647 / 0.118` | **`4,454.4`** | **`5.50×`** | **`true`** |
+| `partition-dense-u8` | `0.767` | `0.385 / 0.046` | **`11,299.3`** | **`8.30×`** (`1.99×` SIMD `1T`) | **`true`** |
+| `partition-efb-subfeat` | `0.980` | `0.981 / 0.707`* | `741.1` | `1.39×`* | **`true`** |
+| `split-stats-unweighted` | `1.018` | `0.888 / 0.665`* | `788.9` | `1.34×`* | **`true`** |
+| `split-stats-weighted` | `1.770` | `1.999 / 0.856` | `612.1` | `2.33×` | **`true`** |
+
+*\*Sub-millisecond (`~0.05–0.15 ms`) Windows `NT` passes can observe a `~0.5 ms` OS timer-tick wake spike when a worker parks between sub-cases.*
+
 ---
 
 ## 3. Reproducible CLI Commands
@@ -99,8 +166,8 @@ All `5/5` S8 cross-ISA determinism canaries and all `64/64` checksums are **`100
 Run all timed benchmarks on an idle host (the `bench-complex` Host-Load Pre-Flight Gate automatically enforces `avg CPU < 15%`, `max CPU < 25%`, `free RAM >= 6 GiB` unless `--allow-loaded` is passed for non-timed diagnostics):
 
 ```sh
-# Complex-scenario S1–S8 suite (with mandatory Host-Load Pre-Flight Gate)
-cargo run --release -p arborsum-bench -- bench-complex --scale standard
+# Complex-scenario S1–S10 suite (with mandatory Host-Load Pre-Flight Gate; add --features arborsum-bench/rayon for outer-Rayon S9)
+cargo run --release -p arborsum-bench --features arborsum-bench/rayon -- bench-complex --scale standard
 
 # Tier-A core, GBDT, forest, and TreeSHAP regression benchmarks (1T & NT)
 just bench-v02 --suite all --threads 14
