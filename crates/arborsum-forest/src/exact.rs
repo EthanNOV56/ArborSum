@@ -10140,7 +10140,7 @@ fn compute_exact_oob_parallel(
                                 let probs = &oob_leaf_values[base..base + num_classes];
                                 let row_out =
                                     &mut block_out[tz * num_classes..(tz + 1) * num_classes];
-                                axpy(1.0, probs, row_out)?;
+                                crate::builder::add_probs_in_place(row_out, probs);
                                 cnts[tz] += 1;
                             }
                         } else {
@@ -10152,7 +10152,7 @@ fn compute_exact_oob_parallel(
                                 let probs = &oob_leaf_values[base..base + num_classes];
                                 let row_out =
                                     &mut block_out[tz * num_classes..(tz + 1) * num_classes];
-                                axpy(1.0, probs, row_out)?;
+                                crate::builder::add_probs_in_place(row_out, probs);
                                 cnts[tz] += 1;
                             }
                         }

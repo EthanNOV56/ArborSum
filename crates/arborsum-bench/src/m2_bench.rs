@@ -34,7 +34,7 @@ use arborsum_core::{
     NodeRange, ParallelMode, ParallelismConfig, PartitionBackend, PartitionColumn,
     QuantizedDataset, Result, RowBlockView, RowMajorView, SplitDecision, SplitKind, SplitMix64,
     StreamingRowBlockBuilder, SyntheticSpec, ThreadPool, WorkloadKind, WorkloadScale,
-    is_avx2_available,
+    is_avx2_available, is_partition_avx512_available,
 };
 use serde::{Deserialize, Serialize};
 
@@ -2159,6 +2159,64 @@ fn run_partition_dense_suite(
                         variant: "avx2_fast_nt",
                         backend: PartitionBackend::Avx2,
                         backend_slug: "avx2",
+                        deterministic: false,
+                        det_block_size,
+                    },
+                    pool_nt,
+                )?);
+            }
+        }
+
+        if matches!(config.backend, M2BackendMode::Both) && is_partition_avx512_available() {
+            if config.deterministic.run_deterministic() {
+                let avx512_1 = bench_dense_data_partition_variant(
+                    wl,
+                    &expected,
+                    DenseVariantSpec {
+                        variant: "avx512_det_1t",
+                        backend: PartitionBackend::Avx512,
+                        backend_slug: "avx512",
+                        deterministic: true,
+                        det_block_size,
+                    },
+                    pool_1t,
+                )?;
+                let avx512_1_ordered = avx512_1.ordered_checksum_u64;
+                entries.push(avx512_1);
+
+                if multi_thread {
+                    let avx512_nt = bench_dense_data_partition_variant(
+                        wl,
+                        &expected,
+                        DenseVariantSpec {
+                            variant: "avx512_det_nt",
+                            backend: PartitionBackend::Avx512,
+                            backend_slug: "avx512",
+                            deterministic: true,
+                            det_block_size,
+                        },
+                        pool_nt,
+                    )?;
+                    if avx512_nt.ordered_checksum_u64 != avx512_1_ordered {
+                        return Err(ArborError::InvalidData {
+                            context: "run_partition_dense_suite",
+                            reason: format!(
+                                "{}: deterministic 1T AVX-512 checksum (0x{avx512_1_ordered:016x}) != NT AVX-512 checksum ({})",
+                                wl.name, avx512_nt.ordered_checksum_hex
+                            ),
+                        });
+                    }
+                    entries.push(avx512_nt);
+                }
+            }
+            if config.deterministic.run_fast() {
+                entries.push(bench_dense_data_partition_variant(
+                    wl,
+                    &expected,
+                    DenseVariantSpec {
+                        variant: "avx512_fast_nt",
+                        backend: PartitionBackend::Avx512,
+                        backend_slug: "avx512",
                         deterministic: false,
                         det_block_size,
                     },

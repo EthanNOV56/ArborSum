@@ -4829,7 +4829,7 @@ fn eval_oob_word_block(
                         let probs =
                             &qt.unscaled_leaf_probs[lid * num_classes..(lid + 1) * num_classes];
                         let row_out = &mut block_out[tz * num_classes..(tz + 1) * num_classes];
-                        axpy(1.0, probs, row_out)?;
+                        add_probs_in_place(row_out, probs);
                         cnts[tz] += 1;
                     }
                 }
@@ -4852,6 +4852,16 @@ fn eval_oob_word_block(
     }
     let _ = out_cols;
     Ok(())
+}
+
+/// Exact `0`-ULP short-slice OOB probability accumulation (`row_out[c] += probs[c]`),
+/// replacing `axpy(1.0, probs, row_out)` inside hot `(tree, oob_row)` loops.
+#[inline(always)]
+pub(crate) fn add_probs_in_place(row_out: &mut [f64], probs: &[f64]) {
+    debug_assert_eq!(row_out.len(), probs.len());
+    for (dst, &p) in row_out.iter_mut().zip(probs.iter()) {
+        *dst += p;
+    }
 }
 
 /// Deterministic lowest-index argmax across a non-empty probability slice.

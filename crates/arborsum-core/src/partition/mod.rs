@@ -1,4 +1,4 @@
-//! Branchless scalar and runtime-dispatched AVX2 sample partitioning primitives.
+//! Branchless scalar and runtime-dispatched AVX2/AVX-512 sample partitioning primitives.
 //!
 //! This module partitions contiguous [`crate::arena::DoubleIndexBuf`] leaf subranges
 //! into left and right child subranges with zero heap allocations inside hot training loops:
@@ -7,7 +7,7 @@
 //! - [`SplitKind`] and [`SplitDecision`]: Exact numerical threshold and categorical bitset split
 //!   rules with explicit missing-bin routing.
 //! - [`PartitionColumn`]: Zero-copy borrowed dense/sparse quantized column view.
-//! - [`PartitionBackend`]: Runtime backend selector (`Auto`, `Scalar`, `Avx2`).
+//! - [`PartitionBackend`]: Runtime backend selector (`Auto`, `Scalar`, `Avx2`, `Avx512`).
 //! - [`DataPartition`]: Reusable zero-allocation sample partitioner supporting both bit-exact
 //!   thread-count-invariant (`deterministic = true`) and hybrid-locality fast parallel execution.
 
@@ -23,6 +23,11 @@ use core::ops::Range;
 use crate::error::{ArborError, Result};
 
 pub use data_partition::{DataPartition, FeatureSplit};
+#[allow(unused_imports)]
+pub(crate) use data_partition::{
+    ResolvedPartitionBackend, compress_block_dispatch, eval_block_dispatch,
+    resolve_partition_backend,
+};
 
 /// Contiguous `[start .. start + len)` node slice inside [`crate::arena::DoubleIndexBuf::active`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -620,12 +625,13 @@ fn validate_sparse_header_view(
 
 /// Execution backend selector for sample partitioning kernels.
 ///
-/// Production callers should use [`PartitionBackend::Auto`]. [`PartitionBackend::Scalar`] and
-/// [`PartitionBackend::Avx2`] enable direct differential testing and micro-benchmarking.
+/// Production callers should use [`PartitionBackend::Auto`]. [`PartitionBackend::Scalar`],
+/// [`PartitionBackend::Avx2`], and [`PartitionBackend::Avx512`] enable direct differential
+/// testing and micro-benchmarking.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PartitionBackend {
-    /// Automatically dispatches to the runtime AVX2 kernel on `x86_64` when supported,
-    /// falling back transparently to the safe scalar kernel otherwise.
+    /// Automatically dispatches `Avx512 -> Avx2 -> Scalar` on `x86_64`, falling back
+    /// transparently to the safe scalar kernel otherwise.
     #[default]
     Auto,
     /// Forces the 100% safe branchless scalar reference kernel.
@@ -635,6 +641,11 @@ pub enum PartitionBackend {
     /// Returns [`ArborError::InvalidConfig`] when invoked on targets/runtimes where
     /// [`is_avx2_available`] is `false`.
     Avx2,
+    /// Explicitly requires the `x86_64` AVX-512 (`F+DQ+VL+BW`) 16-wide `vpcompressd` kernel.
+    ///
+    /// Returns [`ArborError::InvalidConfig`] when invoked on targets/runtimes where
+    /// [`is_partition_avx512_available`] is `false`.
+    Avx512,
 }
 
 /// Returns `true` when the runtime CPU supports AVX2.
@@ -643,6 +654,23 @@ pub fn is_avx2_available() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Returns `true` when the runtime CPU supports `avx512f + avx512dq + avx512vl + avx512bw`
+/// required by the 16-wide `vpcompressd` sample partitioning kernels.
+#[inline]
+pub fn is_partition_avx512_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512dq")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx512bw")
     }
     #[cfg(not(target_arch = "x86_64"))]
     {

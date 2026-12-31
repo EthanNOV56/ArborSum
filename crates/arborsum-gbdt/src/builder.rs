@@ -31,6 +31,7 @@ use arborsum_core::config::{
 use arborsum_core::dataset::{
     BundledColumn, ExecutionGroup, FeatureColumn, FeatureColumnMeta, INACTIVE_BUNDLE_BIN_SLOT,
     QuantizedDataset, RowMajorMultiValBin, check_slice_shape, validate_finite_slice_f64,
+    validate_finite_slice_f64_with_pool,
 };
 use arborsum_core::error::{ArborError, Result};
 use arborsum_core::kernels::histogram::{
@@ -4364,7 +4365,7 @@ impl GbdtWorkspace {
 
         if let Some(custom) = init_score {
             check_slice_shape("init_score", custom.len(), self.n_rows, k)?;
-            validate_finite_slice_f64("init_score", custom)?;
+            validate_finite_slice_f64_with_pool("init_score", custom, Some(pool))?;
             self.scores.as_mut_slice().copy_from_slice(custom);
         } else {
             let scores = self.scores.as_mut_slice();
@@ -7057,21 +7058,26 @@ impl GbdtWorkspace {
         (leaf_total, num_blocks)
     }
 
-    /// Returns the physical-core-aware `ColWise` histogram thread cap:
-    /// - Under `deterministic == true`, caps `ColWise` histogram workers to `physical_cores`
-    ///   only when `4 * max_active_dense_bins * 20` exceeds `effective_l1d_per_thread(nt) - 2 KiB`
-    ///   **and** the leaf's active column + gradient working set exceeds aggregate physical-core
-    ///   L2 capacity (`physical_cores * effective_l2_per_thread(physical_cores)`), eliminating
-    ///   SMT L1d/DRAM thrash on L2-exceeding leaves while keeping full `NT` SMT latency hiding
+    /// Returns the physical-core-aware `ColWise` histogram thread cap unified across both
+    /// `deterministic == true` and `deterministic == false`:
+    /// - Whenever SMT is active (`nt > phys`) and `4 * max_active_dense_bins * 20` exceeds
+    ///   `effective_l1d_per_thread(nt) - 2 KiB`, computes true cache-line-occupied column +
+    ///   gradient working set (`min(n_rows, 64 * leaf_rows)` for indexed leaves, `leaf_rows` for
+    ///   contiguous leaves) and caps `ColWise` histogram workers to `phys.max(1)` when that
+    ///   working set exceeds aggregate physical-core L2 (`phys * eff_l2(phys)`).
+    /// - Eliminates SMT L1d `FourBuf` thrash (`det`) and `TwoBuf` STLF-recurrence + `b_tile`
+    ///   halving (`nondet`) on L2-exceeding leaves while retaining full `NT` SMT latency hiding
     ///   on L2-resident leaves (`0`-ULP `1T == NT` via fixed-geometry `FourBuf`).
-    /// - Under `deterministic == false`, retains all `pool.num_threads()` workers (and uses
-    ///   `TwoBuf` / `OneBuf` per-column sizing inside `select_dense_accum_bufs`).
     #[inline]
-    fn col_wise_hist_thread_cap(&self, pool: &ThreadPool, leaf_rows: usize) -> usize {
+    fn col_wise_hist_thread_cap(
+        &self,
+        pool: &ThreadPool,
+        leaf_rows: usize,
+        is_contiguous: bool,
+    ) -> usize {
         let nt = pool.num_threads();
-        let phys = self.topology.physical_cores();
-        if self.config.determinism.deterministic
-            && nt > phys
+        let phys = self.topology.physical_cores().max(1);
+        if nt > phys
             && self.max_active_dense_bins > 0
             && 4usize
                 .saturating_mul(self.max_active_dense_bins)
@@ -7085,10 +7091,39 @@ impl GbdtWorkspace {
                 GradHessPrecision::F32 => core::mem::size_of::<GradHess>(),
                 GradHessPrecision::F64 => core::mem::size_of::<GradHessF64>(),
             };
-            let leaf_working_set =
-                leaf_rows.saturating_mul(self.active_exec_groups.len().saturating_add(grad_bytes));
+            let eff_contiguous = is_contiguous && self.train_rows.is_none();
+            let col_line_rows = if eff_contiguous {
+                leaf_rows
+            } else {
+                self.n_rows.min(leaf_rows.saturating_mul(64))
+            };
+            let row_extra = grad_bytes + if eff_contiguous { 0 } else { 4 };
+            let ws_bytes = col_line_rows
+                .saturating_mul(self.active_exec_groups.len())
+                .saturating_add(leaf_rows.saturating_mul(row_extra));
             let agg_l2 = phys.saturating_mul(self.topology.effective_l2_per_thread(phys));
-            if leaf_working_set > agg_l2 {
+            if ws_bytes > agg_l2 {
+                return nt.min(phys).max(1);
+            }
+        }
+        nt
+    }
+
+    /// Returns the physical-core-aware `VectorFlatState` histogram thread cap:
+    /// when SMT is active (`nt > phys`) and the per-column vector histogram exceeds a single
+    /// physical core's L1d (`max_active_dense_bins * k_outputs * 16 > l1d_bytes_per_core`, i.e.,
+    /// where `K_TILE = 4` `16 KiB` stack tiles engage such as `K = 20`), caps workers to
+    /// `phys.max(1)` so two SMT siblings never evict each other's `16 KiB` scatter tiles.
+    #[inline]
+    fn vec_hist_thread_cap(&self, pool: &ThreadPool, k_outputs: usize) -> usize {
+        let nt = pool.num_threads();
+        let phys = self.topology.physical_cores().max(1);
+        if nt > phys && self.max_active_dense_bins > 0 {
+            let full_col_ws = self
+                .max_active_dense_bins
+                .saturating_mul(k_outputs)
+                .saturating_mul(core::mem::size_of::<HistBin>());
+            if full_col_ws > self.topology.l1d_bytes_per_core() {
                 return nt.min(phys).max(1);
             }
         }
@@ -7346,7 +7381,7 @@ impl GbdtWorkspace {
                 .layout
                 .total_padded_bins()
                 .saturating_mul(core::mem::size_of::<HistBin>() + core::mem::size_of::<u32>());
-            let hist_thread_cap = self.col_wise_hist_thread_cap(pool, leaf_rows);
+            let hist_thread_cap = self.col_wise_hist_thread_cap(pool, leaf_rows, is_contiguous);
             // Strictly thread-count- and bundle-count-independent predicate: `leaf_rows`,
             // `num_blocks`, `bytes_per_slot_raw`, `tree_features.len()`, and `HistSlotManager`
             // capacity depend solely on logical-feature bin layout and leaf geometry, guaranteeing
@@ -7430,10 +7465,11 @@ impl GbdtWorkspace {
                 return Ok(leaf_total);
             }
 
-            // L2 Row-Tiled Multi-Column ColWise for large wide leaves (`leaf_rows > b_tile`),
-            // keeping `(tile_grads, tile_indices)` (`192 KiB`) hot in L2 across `~16` columns/unit.
+            // L2 Row-Tiled Multi-Column ColWise for large wide leaves (`leaf_rows >= 1.5 * b_tile`),
+            // keeping `(tile_grads, tile_indices)` (`192 KiB`) hot in L2 across `~16` columns/unit
+            // without paying 2x `FourBuf` zero/merge cost on small fractional remainders.
             let b_tile = DET_COL_ROW_TILE.max(b_row).next_multiple_of(b_row);
-            if leaf_rows > b_tile && self.tree_features.len() >= 8 {
+            if leaf_rows >= b_tile.saturating_add(b_tile / 2) && self.tree_features.len() >= 8 {
                 self.build_row_tiled_col_wise(
                     slot,
                     range,
@@ -7580,7 +7616,7 @@ impl GbdtWorkspace {
                     .layout
                     .total_padded_bins()
                     .saturating_mul(core::mem::size_of::<HistBin>() + core::mem::size_of::<u32>());
-                let hist_thread_cap = n_threads;
+                let hist_thread_cap = self.col_wise_hist_thread_cap(pool, leaf_rows, is_contiguous);
                 if n_threads > 1
                     && leaf_rows >= COL_FOUR_STRIPE_MIN_ROWS
                     && num_blocks >= 4
@@ -7671,7 +7707,10 @@ impl GbdtWorkspace {
                 };
                 let row_bytes = grad_bytes + if eff_contiguous { 0 } else { 4 };
                 let b_tile = ((usable / row_bytes.max(1)).clamp(8_192, 32_768) / 256) * 256;
-                if leaf_rows > b_tile && self.active_exec_groups.len() >= 8 {
+                if leaf_rows >= b_tile.saturating_add(b_tile / 2)
+                    && leaf_rows.saturating_mul(row_bytes) > eff_l2 / 2
+                    && self.active_exec_groups.len() >= 8
+                {
                     self.build_row_tiled_col_wise(
                         slot,
                         range,
@@ -13993,8 +14032,9 @@ impl GbdtWorkspace {
         dataset: &QuantizedDataset,
         pool: &ThreadPool,
     ) {
+        let k_outputs = self.vector_flat.as_ref().unwrap().k_outputs;
+        let vec_thread_cap = self.vec_hist_thread_cap(pool, k_outputs);
         let vf = self.vector_flat.as_mut().unwrap();
-        let k_outputs = vf.k_outputs;
         let kernel_backend = vf.kernel_backend;
         let node = self.build_nodes[node_id];
         let range = node.range;
@@ -14044,16 +14084,46 @@ impl GbdtWorkspace {
         }
 
         let n_active_groups = self.active_exec_groups.len();
+        let n_feats = self.tree_features.len();
         let b_row = self.config.determinism.deterministic_row_block_size.max(1);
         let num_blocks = range.len.div_ceil(b_row);
-        let want_two_stripe = range.len >= VECTOR_TWO_STRIPE_MIN_ROWS
-            && num_blocks >= 2
+        // Large-K L1d-tiled vector histograms (`max_logical_bins * K * 16 > 32 KiB`, e.g. `K = 20`)
+        // perform `ceil(K / 4)` sweeps per dense column; 2-stripe LPT balancing across `<= 64`
+        // features eliminates dense/sparse wave tail imbalance while preserving exact `0`-ULP
+        // `1T == NT` and `Unbundled == Lossless EFB` invariance (strictly logical-schema predicate).
+        let large_k_l1_tiled = n_feats <= MAX_PARALLEL_SLOTS && {
+            let col_metas = dataset.column_metas();
+            let max_logical_bins = self
+                .tree_features
+                .iter()
+                .map(|&f| usize::from(col_metas[f].num_bins))
+                .max()
+                .unwrap_or(0);
+            max_logical_bins
+                .saturating_mul(k_outputs)
+                .saturating_mul(core::mem::size_of::<HistBin>())
+                > 32_768
+        };
+        let want_two_stripe = num_blocks >= 2
             && n_active_groups > 0
             && n_active_groups <= MAX_PARALLEL_SLOTS
-            && if self.config.determinism.deterministic {
-                self.tree_features.len() <= VECTOR_TWO_STRIPE_MAX_FEATS
+            && if large_k_l1_tiled {
+                range.len >= 2usize.saturating_mul(b_row)
+                    && slot_cnt_stride.saturating_mul(core::mem::size_of::<HistBin>()) <= 524_288
+                    && if self.config.determinism.deterministic {
+                        range.len.saturating_mul(n_feats) >= slot_cnt_stride.saturating_mul(16)
+                    } else {
+                        pool.num_threads() > 1
+                            && range.len.saturating_mul(n_active_groups)
+                                >= slot_cnt_stride.saturating_mul(16)
+                    }
             } else {
-                pool.num_threads() > 1 && n_active_groups < pool.num_threads()
+                range.len >= VECTOR_TWO_STRIPE_MIN_ROWS
+                    && if self.config.determinism.deterministic {
+                        n_feats <= VECTOR_TWO_STRIPE_MAX_FEATS
+                    } else {
+                        pool.num_threads() > 1 && n_active_groups < pool.num_threads()
+                    }
             };
 
         if want_two_stripe && let Some(tmp_slot) = vf.slot_mgr.try_acquire_temp() {
@@ -14159,7 +14229,7 @@ impl GbdtWorkspace {
                 .saturating_mul(n_active_groups)
                 .saturating_mul(k_outputs);
             let eff_t = (est_work / 4_096)
-                .min(pool.num_threads())
+                .min(vec_thread_cap)
                 .min(total_units)
                 .max(1);
 
@@ -14480,9 +14550,7 @@ impl GbdtWorkspace {
             .len
             .saturating_mul(n_active_groups)
             .saturating_mul(k_outputs);
-        let hist_threads = (est_work / 4_096)
-            .min(pool.num_threads())
-            .min(n_active_groups);
+        let hist_threads = (est_work / 4_096).min(vec_thread_cap).min(n_active_groups);
 
         if hist_threads <= 1 {
             for &g_u32 in &self.active_exec_groups {

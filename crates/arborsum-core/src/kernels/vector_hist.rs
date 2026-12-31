@@ -145,6 +145,24 @@ fn vector_right_sum_exact_suffix(
 }
 
 #[inline]
+#[cfg(target_arch = "x86_64")]
+fn should_tile_k4(nb: usize, k_outputs: usize, n_rows: usize) -> bool {
+    #[cfg(miri)]
+    const TILE_THRESHOLD_BYTES: usize = 512;
+    #[cfg(not(miri))]
+    const TILE_THRESHOLD_BYTES: usize = 32 * 1024;
+
+    k_outputs > 4
+        && nb > 0
+        && nb <= 256
+        && nb
+            .saturating_mul(k_outputs)
+            .saturating_mul(core::mem::size_of::<HistBin>())
+            > TILE_THRESHOLD_BYTES
+        && n_rows >= nb.saturating_mul(2)
+}
+
+#[inline]
 fn validate_u4_column(
     context: &'static str,
     packed_bins: &[u8],
@@ -2128,6 +2146,7 @@ mod simd_avx2 {
     };
     use crate::error::{ArborError, Result};
     use crate::kernels::histogram::SubtractionStatus;
+    use crate::parallel::CacheLineAligned;
     use crate::types::{GradHess, GradHessF64, HistBin};
 
     // ---- Single-Op Strict-Provenance Load/Store Helpers ----
@@ -2999,6 +3018,296 @@ mod simd_avx2 {
         }
     }
 
+    /// Cleanly isolated L1d-resident `K_TILE = 4` (`16 KiB` 64-byte-aligned stack tile)
+    /// `DenseU8` contiguous vector histogram scatter (`GradHess`, `0`-ULP ascending order).
+    ///
+    /// Preserved cleanly as a standalone helper for Phase 3A integration (`K_TILE = 4` = `64 B`
+    /// per bin = `1` cache line per bin across `<= 256` bins).
+    #[target_feature(enable = "avx2")]
+    fn accum_dense_u8_contig_k4_tiled_f32(
+        bslice: &[u8],
+        nb: usize,
+        ordered_gh: &[GradHess],
+        k_outputs: usize,
+        hist: &mut [HistBin],
+        counts: &mut [u32],
+    ) {
+        let n = bslice.len();
+        let n4 = n & !3usize;
+        let mut tile = CacheLineAligned::new([[HistBin::zero(); 4]; 256]);
+        let tile_bins = &mut (*tile)[..nb];
+
+        let mut k0 = 0usize;
+        while k0 + 4 <= k_outputs {
+            if k0 > 0 {
+                for row in tile_bins.iter_mut() {
+                    *row = [HistBin::zero(); 4];
+                }
+            }
+            let mut i = 0usize;
+            while i < n4 {
+                let b0 = usize::from(bslice[i]);
+                let b1 = usize::from(bslice[i + 1]);
+                let b2 = usize::from(bslice[i + 2]);
+                let b3 = usize::from(bslice[i + 3]);
+                if k0 == 0 {
+                    counts[b0] += 1;
+                    counts[b1] += 1;
+                    counts[b2] += 1;
+                    counts[b3] += 1;
+                }
+                let off0 = i * k_outputs + k0;
+                let g0a = load_gh_f32_2_widen(ordered_gh, off0);
+                let g0b = load_gh_f32_2_widen(ordered_gh, off0 + 2);
+                let h0a = load_hist_2(&tile_bins[b0], 0);
+                let h0b = load_hist_2(&tile_bins[b0], 2);
+                store_hist_2(&mut tile_bins[b0], 0, _mm256_add_pd(h0a, g0a));
+                store_hist_2(&mut tile_bins[b0], 2, _mm256_add_pd(h0b, g0b));
+
+                let off1 = off0 + k_outputs;
+                let g1a = load_gh_f32_2_widen(ordered_gh, off1);
+                let g1b = load_gh_f32_2_widen(ordered_gh, off1 + 2);
+                let h1a = load_hist_2(&tile_bins[b1], 0);
+                let h1b = load_hist_2(&tile_bins[b1], 2);
+                store_hist_2(&mut tile_bins[b1], 0, _mm256_add_pd(h1a, g1a));
+                store_hist_2(&mut tile_bins[b1], 2, _mm256_add_pd(h1b, g1b));
+
+                let off2 = off1 + k_outputs;
+                let g2a = load_gh_f32_2_widen(ordered_gh, off2);
+                let g2b = load_gh_f32_2_widen(ordered_gh, off2 + 2);
+                let h2a = load_hist_2(&tile_bins[b2], 0);
+                let h2b = load_hist_2(&tile_bins[b2], 2);
+                store_hist_2(&mut tile_bins[b2], 0, _mm256_add_pd(h2a, g2a));
+                store_hist_2(&mut tile_bins[b2], 2, _mm256_add_pd(h2b, g2b));
+
+                let off3 = off2 + k_outputs;
+                let g3a = load_gh_f32_2_widen(ordered_gh, off3);
+                let g3b = load_gh_f32_2_widen(ordered_gh, off3 + 2);
+                let h3a = load_hist_2(&tile_bins[b3], 0);
+                let h3b = load_hist_2(&tile_bins[b3], 2);
+                store_hist_2(&mut tile_bins[b3], 0, _mm256_add_pd(h3a, g3a));
+                store_hist_2(&mut tile_bins[b3], 2, _mm256_add_pd(h3b, g3b));
+                i += 4;
+            }
+            while i < n {
+                let b = usize::from(bslice[i]);
+                if k0 == 0 {
+                    counts[b] += 1;
+                }
+                let off = i * k_outputs + k0;
+                let ga = load_gh_f32_2_widen(ordered_gh, off);
+                let gb = load_gh_f32_2_widen(ordered_gh, off + 2);
+                let ha = load_hist_2(&tile_bins[b], 0);
+                let hb = load_hist_2(&tile_bins[b], 2);
+                store_hist_2(&mut tile_bins[b], 0, _mm256_add_pd(ha, ga));
+                store_hist_2(&mut tile_bins[b], 2, _mm256_add_pd(hb, gb));
+                i += 1;
+            }
+            for (b, row) in tile_bins.iter().enumerate() {
+                let dst = b * k_outputs + k0;
+                store_hist_2(hist, dst, load_hist_2(row, 0));
+                store_hist_2(hist, dst + 2, load_hist_2(row, 2));
+            }
+            k0 += 4;
+        }
+
+        let rem = k_outputs - k0;
+        if rem > 0 {
+            for row in tile_bins.iter_mut() {
+                *row = [HistBin::zero(); 4];
+            }
+            match rem {
+                3 => {
+                    for (pos, &b_u8) in bslice.iter().enumerate() {
+                        let b = usize::from(b_u8);
+                        let off = pos * k_outputs + k0;
+                        let g01 = load_gh_f32_2_widen(ordered_gh, off);
+                        let g2 = load_gh_f32_1_widen(&ordered_gh[off + 2]);
+                        let h01 = load_hist_2(&tile_bins[b], 0);
+                        let h2 = load_hist_1(&tile_bins[b][2]);
+                        store_hist_2(&mut tile_bins[b], 0, _mm256_add_pd(h01, g01));
+                        store_hist_1(&mut tile_bins[b][2], _mm_add_pd(h2, g2));
+                    }
+                    for (b, row) in tile_bins.iter().enumerate() {
+                        let dst = b * k_outputs + k0;
+                        store_hist_2(hist, dst, load_hist_2(row, 0));
+                        store_hist_1(&mut hist[dst + 2], load_hist_1(&row[2]));
+                    }
+                }
+                2 => {
+                    for (pos, &b_u8) in bslice.iter().enumerate() {
+                        let b = usize::from(b_u8);
+                        let off = pos * k_outputs + k0;
+                        let g01 = load_gh_f32_2_widen(ordered_gh, off);
+                        let h01 = load_hist_2(&tile_bins[b], 0);
+                        store_hist_2(&mut tile_bins[b], 0, _mm256_add_pd(h01, g01));
+                    }
+                    for (b, row) in tile_bins.iter().enumerate() {
+                        let dst = b * k_outputs + k0;
+                        store_hist_2(hist, dst, load_hist_2(row, 0));
+                    }
+                }
+                _ => {
+                    for (pos, &b_u8) in bslice.iter().enumerate() {
+                        let b = usize::from(b_u8);
+                        let off = pos * k_outputs + k0;
+                        let g0 = load_gh_f32_1_widen(&ordered_gh[off]);
+                        let h0 = load_hist_1(&tile_bins[b][0]);
+                        store_hist_1(&mut tile_bins[b][0], _mm_add_pd(h0, g0));
+                    }
+                    for (b, row) in tile_bins.iter().enumerate() {
+                        let dst = b * k_outputs + k0;
+                        store_hist_1(&mut hist[dst], load_hist_1(&row[0]));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cleanly isolated L1d-resident `K_TILE = 4` (`16 KiB` 64-byte-aligned stack tile)
+    /// `DenseU8` indexed vector histogram scatter (`GradHess`, `0`-ULP ascending order).
+    #[target_feature(enable = "avx2")]
+    fn accum_dense_u8_indexed_k4_tiled_f32(
+        bins: &[u8],
+        nb: usize,
+        indices: &[u32],
+        ordered_gh: &[GradHess],
+        k_outputs: usize,
+        hist: &mut [HistBin],
+        counts: &mut [u32],
+    ) {
+        let n = indices.len();
+        let n4 = n & !3usize;
+        let mut tile = CacheLineAligned::new([[HistBin::zero(); 4]; 256]);
+        let tile_bins = &mut (*tile)[..nb];
+
+        let mut k0 = 0usize;
+        while k0 + 4 <= k_outputs {
+            if k0 > 0 {
+                for row in tile_bins.iter_mut() {
+                    *row = [HistBin::zero(); 4];
+                }
+            }
+            let mut i = 0usize;
+            while i < n4 {
+                let b0 = usize::from(bins[indices[i] as usize]);
+                let b1 = usize::from(bins[indices[i + 1] as usize]);
+                let b2 = usize::from(bins[indices[i + 2] as usize]);
+                let b3 = usize::from(bins[indices[i + 3] as usize]);
+                if k0 == 0 {
+                    counts[b0] += 1;
+                    counts[b1] += 1;
+                    counts[b2] += 1;
+                    counts[b3] += 1;
+                }
+                let off0 = i * k_outputs + k0;
+                let g0a = load_gh_f32_2_widen(ordered_gh, off0);
+                let g0b = load_gh_f32_2_widen(ordered_gh, off0 + 2);
+                let h0a = load_hist_2(&tile_bins[b0], 0);
+                let h0b = load_hist_2(&tile_bins[b0], 2);
+                store_hist_2(&mut tile_bins[b0], 0, _mm256_add_pd(h0a, g0a));
+                store_hist_2(&mut tile_bins[b0], 2, _mm256_add_pd(h0b, g0b));
+
+                let off1 = off0 + k_outputs;
+                let g1a = load_gh_f32_2_widen(ordered_gh, off1);
+                let g1b = load_gh_f32_2_widen(ordered_gh, off1 + 2);
+                let h1a = load_hist_2(&tile_bins[b1], 0);
+                let h1b = load_hist_2(&tile_bins[b1], 2);
+                store_hist_2(&mut tile_bins[b1], 0, _mm256_add_pd(h1a, g1a));
+                store_hist_2(&mut tile_bins[b1], 2, _mm256_add_pd(h1b, g1b));
+
+                let off2 = off1 + k_outputs;
+                let g2a = load_gh_f32_2_widen(ordered_gh, off2);
+                let g2b = load_gh_f32_2_widen(ordered_gh, off2 + 2);
+                let h2a = load_hist_2(&tile_bins[b2], 0);
+                let h2b = load_hist_2(&tile_bins[b2], 2);
+                store_hist_2(&mut tile_bins[b2], 0, _mm256_add_pd(h2a, g2a));
+                store_hist_2(&mut tile_bins[b2], 2, _mm256_add_pd(h2b, g2b));
+
+                let off3 = off2 + k_outputs;
+                let g3a = load_gh_f32_2_widen(ordered_gh, off3);
+                let g3b = load_gh_f32_2_widen(ordered_gh, off3 + 2);
+                let h3a = load_hist_2(&tile_bins[b3], 0);
+                let h3b = load_hist_2(&tile_bins[b3], 2);
+                store_hist_2(&mut tile_bins[b3], 0, _mm256_add_pd(h3a, g3a));
+                store_hist_2(&mut tile_bins[b3], 2, _mm256_add_pd(h3b, g3b));
+                i += 4;
+            }
+            while i < n {
+                let b = usize::from(bins[indices[i] as usize]);
+                if k0 == 0 {
+                    counts[b] += 1;
+                }
+                let off = i * k_outputs + k0;
+                let ga = load_gh_f32_2_widen(ordered_gh, off);
+                let gb = load_gh_f32_2_widen(ordered_gh, off + 2);
+                let ha = load_hist_2(&tile_bins[b], 0);
+                let hb = load_hist_2(&tile_bins[b], 2);
+                store_hist_2(&mut tile_bins[b], 0, _mm256_add_pd(ha, ga));
+                store_hist_2(&mut tile_bins[b], 2, _mm256_add_pd(hb, gb));
+                i += 1;
+            }
+            for (b, row) in tile_bins.iter().enumerate() {
+                let dst = b * k_outputs + k0;
+                store_hist_2(hist, dst, load_hist_2(row, 0));
+                store_hist_2(hist, dst + 2, load_hist_2(row, 2));
+            }
+            k0 += 4;
+        }
+
+        let rem = k_outputs - k0;
+        if rem > 0 {
+            for row in tile_bins.iter_mut() {
+                *row = [HistBin::zero(); 4];
+            }
+            match rem {
+                3 => {
+                    for (pos, &r_u32) in indices.iter().enumerate() {
+                        let b = usize::from(bins[r_u32 as usize]);
+                        let off = pos * k_outputs + k0;
+                        let g01 = load_gh_f32_2_widen(ordered_gh, off);
+                        let g2 = load_gh_f32_1_widen(&ordered_gh[off + 2]);
+                        let h01 = load_hist_2(&tile_bins[b], 0);
+                        let h2 = load_hist_1(&tile_bins[b][2]);
+                        store_hist_2(&mut tile_bins[b], 0, _mm256_add_pd(h01, g01));
+                        store_hist_1(&mut tile_bins[b][2], _mm_add_pd(h2, g2));
+                    }
+                    for (b, row) in tile_bins.iter().enumerate() {
+                        let dst = b * k_outputs + k0;
+                        store_hist_2(hist, dst, load_hist_2(row, 0));
+                        store_hist_1(&mut hist[dst + 2], load_hist_1(&row[2]));
+                    }
+                }
+                2 => {
+                    for (pos, &r_u32) in indices.iter().enumerate() {
+                        let b = usize::from(bins[r_u32 as usize]);
+                        let off = pos * k_outputs + k0;
+                        let g01 = load_gh_f32_2_widen(ordered_gh, off);
+                        let h01 = load_hist_2(&tile_bins[b], 0);
+                        store_hist_2(&mut tile_bins[b], 0, _mm256_add_pd(h01, g01));
+                    }
+                    for (b, row) in tile_bins.iter().enumerate() {
+                        let dst = b * k_outputs + k0;
+                        store_hist_2(hist, dst, load_hist_2(row, 0));
+                    }
+                }
+                _ => {
+                    for (pos, &r_u32) in indices.iter().enumerate() {
+                        let b = usize::from(bins[r_u32 as usize]);
+                        let off = pos * k_outputs + k0;
+                        let g0 = load_gh_f32_1_widen(&ordered_gh[off]);
+                        let h0 = load_hist_1(&tile_bins[b][0]);
+                        store_hist_1(&mut tile_bins[b][0], _mm_add_pd(h0, g0));
+                    }
+                    for (b, row) in tile_bins.iter().enumerate() {
+                        let dst = b * k_outputs + k0;
+                        store_hist_1(&mut hist[dst], load_hist_1(&row[0]));
+                    }
+                }
+            }
+        }
+    }
+
     /// 4-row unrolled `DenseU8` contiguous accumulation for specialized `K` (`GradHess`).
     #[target_feature(enable = "avx2")]
     fn accum_dense_u8_contig_f32(
@@ -3017,6 +3326,10 @@ mod simd_avx2 {
                     return Err(invalid_bin_error(CTX, pos, u16::from(b_u8), nb as u16));
                 }
             }
+        }
+        if super::should_tile_k4(nb, k_outputs, n) {
+            accum_dense_u8_contig_k4_tiled_f32(bslice, nb, ordered_gh, k_outputs, hist, counts);
+            return Ok(());
         }
         macro_rules! unroll4 {
             ($k:expr, $f:ident) => {{
@@ -3083,6 +3396,12 @@ mod simd_avx2 {
             if nb < 256 && usize::from(bins[r]) >= nb {
                 return Err(invalid_bin_error(CTX, pos, u16::from(bins[r]), nb as u16));
             }
+        }
+        if super::should_tile_k4(nb, k_outputs, n) {
+            accum_dense_u8_indexed_k4_tiled_f32(
+                bins, nb, indices, ordered_gh, k_outputs, hist, counts,
+            );
+            return Ok(());
         }
         macro_rules! unroll4 {
             ($k:expr, $f:ident) => {{
@@ -6220,9 +6539,9 @@ mod simd_avx512 {
         _mm256_max_pd, _mm256_movemask_pd, _mm256_mul_pd, _mm256_or_pd, _mm256_set1_pd,
         _mm256_setzero_pd, _mm256_storeu_pd, _mm256_storeu_ps, _mm256_sub_pd, _mm512_add_epi32,
         _mm512_add_pd, _mm512_andnot_pd, _mm512_castpd512_pd256, _mm512_div_pd,
-        _mm512_extractf64x4_pd, _mm512_loadu_pd, _mm512_loadu_si512, _mm512_maskz_loadu_pd,
-        _mm512_mul_pd, _mm512_set_epi64, _mm512_set1_pd, _mm512_setzero_pd, _mm512_storeu_pd,
-        _mm512_storeu_si512, _mm512_sub_pd,
+        _mm512_extractf64x4_pd, _mm512_load_pd, _mm512_loadu_pd, _mm512_loadu_si512,
+        _mm512_maskz_loadu_pd, _mm512_mul_pd, _mm512_set_epi64, _mm512_set1_pd, _mm512_setzero_pd,
+        _mm512_store_pd, _mm512_storeu_pd, _mm512_storeu_si512, _mm512_sub_pd,
     };
     #[cfg(not(miri))]
     use core::arch::x86_64::{
@@ -6243,6 +6562,7 @@ mod simd_avx512 {
     };
     use crate::error::{ArborError, Result};
     use crate::kernels::histogram::SubtractionStatus;
+    use crate::parallel::CacheLineAligned;
     use crate::types::{GradHess, GradHessF64, HistBin};
 
     // ---- Single-Op Strict-Provenance Load/Store Helpers ----
@@ -6307,6 +6627,28 @@ mod simd_avx512 {
         // SAFETY: `sub` spans 4 live writable `HistBin`s (64B provenance);
         // `_mm512_storeu_pd` requires no alignment beyond 1 byte.
         unsafe { _mm512_storeu_pd(ptr, v) };
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
+    #[allow(unsafe_code)]
+    fn load_tile4_aligned(row: &[HistBin; 4]) -> __m512d {
+        let ptr = row.as_ptr().cast::<f64>();
+        debug_assert_eq!(ptr as usize % 64, 0);
+        // SAFETY: `row` is an element of `CacheLineAligned<[[HistBin; 4]; 256]>` (`size == 64`),
+        // so `ptr` is 64-byte aligned and references 8 initialized `f64`s (64B provenance).
+        unsafe { _mm512_load_pd(ptr) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
+    #[allow(unsafe_code)]
+    fn store_tile4_aligned(row: &mut [HistBin; 4], v: __m512d) {
+        let ptr = row.as_mut_ptr().cast::<f64>();
+        debug_assert_eq!(ptr as usize % 64, 0);
+        // SAFETY: `row` is an element of `CacheLineAligned<[[HistBin; 4]; 256]>` (`size == 64`),
+        // so `ptr` is 64-byte aligned and exclusively references 8 writable `f64`s (64B provenance).
+        unsafe { _mm512_store_pd(ptr, v) };
     }
 
     #[inline]
@@ -7527,6 +7869,262 @@ mod simd_avx512 {
 
     // ---- AVX-512 Column & Bundle Builders ----
 
+    /// Cleanly isolated L1d-resident `K_TILE = 4` (`16 KiB` 64-byte-aligned stack tile)
+    /// `DenseU8` contiguous vector histogram scatter (`GradHess`, `0`-ULP ascending order).
+    ///
+    /// Each `tile_bins[b]` is a 64-byte-aligned single cache line (`4 * HistBin = 8 * f64 = 1 ZMM`),
+    /// enabling aligned `_mm512_load_pd` / `_mm512_add_pd` / `_mm512_store_pd` with 100% L1d hits.
+    #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
+    fn accum_dense_u8_contig_k4_tiled_f32(
+        bslice: &[u8],
+        nb: usize,
+        ordered_gh: &[GradHess],
+        k_outputs: usize,
+        hist: &mut [HistBin],
+        counts: &mut [u32],
+    ) {
+        let n = bslice.len();
+        let n4 = n & !3usize;
+        let mut tile = CacheLineAligned::new([[HistBin::zero(); 4]; 256]);
+        let tile_bins = &mut (*tile)[..nb];
+
+        let mut k0 = 0usize;
+        while k0 + 4 <= k_outputs {
+            if k0 > 0 {
+                for row in tile_bins.iter_mut() {
+                    store_tile4_aligned(row, _mm512_setzero_pd());
+                }
+            }
+            let mut i = 0usize;
+            while i < n4 {
+                let b0 = usize::from(bslice[i]);
+                let b1 = usize::from(bslice[i + 1]);
+                let b2 = usize::from(bslice[i + 2]);
+                let b3 = usize::from(bslice[i + 3]);
+                if k0 == 0 {
+                    counts[b0] += 1;
+                    counts[b1] += 1;
+                    counts[b2] += 1;
+                    counts[b3] += 1;
+                }
+                let off0 = i * k_outputs + k0;
+                let g0 = load_gh_f32_4_widen(ordered_gh, off0);
+                let h0 = load_tile4_aligned(&tile_bins[b0]);
+                store_tile4_aligned(&mut tile_bins[b0], _mm512_add_pd(h0, g0));
+
+                let off1 = off0 + k_outputs;
+                let g1 = load_gh_f32_4_widen(ordered_gh, off1);
+                let h1 = load_tile4_aligned(&tile_bins[b1]);
+                store_tile4_aligned(&mut tile_bins[b1], _mm512_add_pd(h1, g1));
+
+                let off2 = off1 + k_outputs;
+                let g2 = load_gh_f32_4_widen(ordered_gh, off2);
+                let h2 = load_tile4_aligned(&tile_bins[b2]);
+                store_tile4_aligned(&mut tile_bins[b2], _mm512_add_pd(h2, g2));
+
+                let off3 = off2 + k_outputs;
+                let g3 = load_gh_f32_4_widen(ordered_gh, off3);
+                let h3 = load_tile4_aligned(&tile_bins[b3]);
+                store_tile4_aligned(&mut tile_bins[b3], _mm512_add_pd(h3, g3));
+                i += 4;
+            }
+            while i < n {
+                let b = usize::from(bslice[i]);
+                if k0 == 0 {
+                    counts[b] += 1;
+                }
+                let off = i * k_outputs + k0;
+                let g = load_gh_f32_4_widen(ordered_gh, off);
+                let h = load_tile4_aligned(&tile_bins[b]);
+                store_tile4_aligned(&mut tile_bins[b], _mm512_add_pd(h, g));
+                i += 1;
+            }
+            for (b, row) in tile_bins.iter().enumerate() {
+                store_hist_4(hist, b * k_outputs + k0, load_tile4_aligned(row));
+            }
+            k0 += 4;
+        }
+
+        let rem = k_outputs - k0;
+        if rem > 0 {
+            for row in tile_bins.iter_mut() {
+                store_tile4_aligned(row, _mm512_setzero_pd());
+            }
+            match rem {
+                3 => {
+                    for (pos, &b_u8) in bslice.iter().enumerate() {
+                        let b = usize::from(b_u8);
+                        let off = pos * k_outputs + k0;
+                        let g01 = load_gh_f32_2_widen(ordered_gh, off);
+                        let g2 = load_gh_f32_1_widen(&ordered_gh[off + 2]);
+                        let h01 = load_hist_2(&tile_bins[b], 0);
+                        let h2 = load_hist_1(&tile_bins[b][2]);
+                        store_hist_2(&mut tile_bins[b], 0, _mm256_add_pd(h01, g01));
+                        store_hist_1(&mut tile_bins[b][2], _mm_add_pd(h2, g2));
+                    }
+                    for (b, row) in tile_bins.iter().enumerate() {
+                        let dst = b * k_outputs + k0;
+                        store_hist_2(hist, dst, load_hist_2(row, 0));
+                        store_hist_1(&mut hist[dst + 2], load_hist_1(&row[2]));
+                    }
+                }
+                2 => {
+                    for (pos, &b_u8) in bslice.iter().enumerate() {
+                        let b = usize::from(b_u8);
+                        let off = pos * k_outputs + k0;
+                        let g01 = load_gh_f32_2_widen(ordered_gh, off);
+                        let h01 = load_hist_2(&tile_bins[b], 0);
+                        store_hist_2(&mut tile_bins[b], 0, _mm256_add_pd(h01, g01));
+                    }
+                    for (b, row) in tile_bins.iter().enumerate() {
+                        let dst = b * k_outputs + k0;
+                        store_hist_2(hist, dst, load_hist_2(row, 0));
+                    }
+                }
+                _ => {
+                    for (pos, &b_u8) in bslice.iter().enumerate() {
+                        let b = usize::from(b_u8);
+                        let off = pos * k_outputs + k0;
+                        let g0 = load_gh_f32_1_widen(&ordered_gh[off]);
+                        let h0 = load_hist_1(&tile_bins[b][0]);
+                        store_hist_1(&mut tile_bins[b][0], _mm_add_pd(h0, g0));
+                    }
+                    for (b, row) in tile_bins.iter().enumerate() {
+                        let dst = b * k_outputs + k0;
+                        store_hist_1(&mut hist[dst], load_hist_1(&row[0]));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cleanly isolated L1d-resident `K_TILE = 4` (`16 KiB` 64-byte-aligned stack tile)
+    /// `DenseU8` indexed vector histogram scatter (`GradHess`, `0`-ULP ascending order).
+    #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
+    fn accum_dense_u8_indexed_k4_tiled_f32(
+        bins: &[u8],
+        nb: usize,
+        indices: &[u32],
+        ordered_gh: &[GradHess],
+        k_outputs: usize,
+        hist: &mut [HistBin],
+        counts: &mut [u32],
+    ) {
+        let n = indices.len();
+        let n4 = n & !3usize;
+        let mut tile = CacheLineAligned::new([[HistBin::zero(); 4]; 256]);
+        let tile_bins = &mut (*tile)[..nb];
+
+        let mut k0 = 0usize;
+        while k0 + 4 <= k_outputs {
+            if k0 > 0 {
+                for row in tile_bins.iter_mut() {
+                    store_tile4_aligned(row, _mm512_setzero_pd());
+                }
+            }
+            let mut i = 0usize;
+            while i < n4 {
+                let b0 = usize::from(bins[indices[i] as usize]);
+                let b1 = usize::from(bins[indices[i + 1] as usize]);
+                let b2 = usize::from(bins[indices[i + 2] as usize]);
+                let b3 = usize::from(bins[indices[i + 3] as usize]);
+                if k0 == 0 {
+                    counts[b0] += 1;
+                    counts[b1] += 1;
+                    counts[b2] += 1;
+                    counts[b3] += 1;
+                }
+                let off0 = i * k_outputs + k0;
+                let g0 = load_gh_f32_4_widen(ordered_gh, off0);
+                let h0 = load_tile4_aligned(&tile_bins[b0]);
+                store_tile4_aligned(&mut tile_bins[b0], _mm512_add_pd(h0, g0));
+
+                let off1 = off0 + k_outputs;
+                let g1 = load_gh_f32_4_widen(ordered_gh, off1);
+                let h1 = load_tile4_aligned(&tile_bins[b1]);
+                store_tile4_aligned(&mut tile_bins[b1], _mm512_add_pd(h1, g1));
+
+                let off2 = off1 + k_outputs;
+                let g2 = load_gh_f32_4_widen(ordered_gh, off2);
+                let h2 = load_tile4_aligned(&tile_bins[b2]);
+                store_tile4_aligned(&mut tile_bins[b2], _mm512_add_pd(h2, g2));
+
+                let off3 = off2 + k_outputs;
+                let g3 = load_gh_f32_4_widen(ordered_gh, off3);
+                let h3 = load_tile4_aligned(&tile_bins[b3]);
+                store_tile4_aligned(&mut tile_bins[b3], _mm512_add_pd(h3, g3));
+                i += 4;
+            }
+            while i < n {
+                let b = usize::from(bins[indices[i] as usize]);
+                if k0 == 0 {
+                    counts[b] += 1;
+                }
+                let off = i * k_outputs + k0;
+                let g = load_gh_f32_4_widen(ordered_gh, off);
+                let h = load_tile4_aligned(&tile_bins[b]);
+                store_tile4_aligned(&mut tile_bins[b], _mm512_add_pd(h, g));
+                i += 1;
+            }
+            for (b, row) in tile_bins.iter().enumerate() {
+                store_hist_4(hist, b * k_outputs + k0, load_tile4_aligned(row));
+            }
+            k0 += 4;
+        }
+
+        let rem = k_outputs - k0;
+        if rem > 0 {
+            for row in tile_bins.iter_mut() {
+                store_tile4_aligned(row, _mm512_setzero_pd());
+            }
+            match rem {
+                3 => {
+                    for (pos, &r_u32) in indices.iter().enumerate() {
+                        let b = usize::from(bins[r_u32 as usize]);
+                        let off = pos * k_outputs + k0;
+                        let g01 = load_gh_f32_2_widen(ordered_gh, off);
+                        let g2 = load_gh_f32_1_widen(&ordered_gh[off + 2]);
+                        let h01 = load_hist_2(&tile_bins[b], 0);
+                        let h2 = load_hist_1(&tile_bins[b][2]);
+                        store_hist_2(&mut tile_bins[b], 0, _mm256_add_pd(h01, g01));
+                        store_hist_1(&mut tile_bins[b][2], _mm_add_pd(h2, g2));
+                    }
+                    for (b, row) in tile_bins.iter().enumerate() {
+                        let dst = b * k_outputs + k0;
+                        store_hist_2(hist, dst, load_hist_2(row, 0));
+                        store_hist_1(&mut hist[dst + 2], load_hist_1(&row[2]));
+                    }
+                }
+                2 => {
+                    for (pos, &r_u32) in indices.iter().enumerate() {
+                        let b = usize::from(bins[r_u32 as usize]);
+                        let off = pos * k_outputs + k0;
+                        let g01 = load_gh_f32_2_widen(ordered_gh, off);
+                        let h01 = load_hist_2(&tile_bins[b], 0);
+                        store_hist_2(&mut tile_bins[b], 0, _mm256_add_pd(h01, g01));
+                    }
+                    for (b, row) in tile_bins.iter().enumerate() {
+                        let dst = b * k_outputs + k0;
+                        store_hist_2(hist, dst, load_hist_2(row, 0));
+                    }
+                }
+                _ => {
+                    for (pos, &r_u32) in indices.iter().enumerate() {
+                        let b = usize::from(bins[r_u32 as usize]);
+                        let off = pos * k_outputs + k0;
+                        let g0 = load_gh_f32_1_widen(&ordered_gh[off]);
+                        let h0 = load_hist_1(&tile_bins[b][0]);
+                        store_hist_1(&mut tile_bins[b][0], _mm_add_pd(h0, g0));
+                    }
+                    for (b, row) in tile_bins.iter().enumerate() {
+                        let dst = b * k_outputs + k0;
+                        store_hist_1(&mut hist[dst], load_hist_1(&row[0]));
+                    }
+                }
+            }
+        }
+    }
+
     #[target_feature(enable = "avx512f,avx512vl,avx512dq")]
     fn accum_dense_u8_contig_f32(
         bslice: &[u8],
@@ -7544,6 +8142,10 @@ mod simd_avx512 {
                     return Err(invalid_bin_error(CTX, pos, u16::from(b_u8), nb as u16));
                 }
             }
+        }
+        if super::should_tile_k4(nb, k_outputs, n) {
+            accum_dense_u8_contig_k4_tiled_f32(bslice, nb, ordered_gh, k_outputs, hist, counts);
+            return Ok(());
         }
         macro_rules! unroll4 {
             ($k:expr, $f:ident) => {{
@@ -7610,6 +8212,12 @@ mod simd_avx512 {
             if nb < 256 && usize::from(bins[r]) >= nb {
                 return Err(invalid_bin_error(CTX, pos, u16::from(bins[r]), nb as u16));
             }
+        }
+        if super::should_tile_k4(nb, k_outputs, n) {
+            accum_dense_u8_indexed_k4_tiled_f32(
+                bins, nb, indices, ordered_gh, k_outputs, hist, counts,
+            );
+            return Ok(());
         }
         macro_rules! unroll4 {
             ($k:expr, $f:ident) => {{
@@ -15544,6 +16152,153 @@ mod tests {
                                 "with_missing dr K={k} k_fin={k_fin} mode={miss_mode} t={t} {bk:?}"
                             );
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vector_hist_k_tile4_zero_ulp_oracle() {
+        let mut rng = Xoshiro256PlusPlus::from_seed(0x4B54_494C_4534);
+        let mut backends = vec![KernelBackend::Scalar];
+        if KernelBackend::Avx2.resolve().is_ok() {
+            backends.push(KernelBackend::Avx2);
+        }
+        if KernelBackend::Avx512.resolve().is_ok() {
+            backends.push(KernelBackend::Avx512);
+        }
+
+        #[cfg(miri)]
+        let (ks, nbs): (&[usize], &[usize]) = (&[5, 7, 8, 9, 13], &[16, 33]);
+        #[cfg(not(miri))]
+        let (ks, nbs): (&[usize], &[usize]) =
+            (&[5, 7, 8, 9, 12, 16, 17, 20, 32], &[16, 63, 128, 255, 256]);
+
+        let scales = [1.0e-30_f32, 1.0_f32, 1.0e13_f32];
+        for &k in ks {
+            for &nb in nbs {
+                let n_rows = (nb * 2 + 19).max(67);
+                let mut bins = AlignedVec::<u8, 64>::try_zeroed(n_rows).unwrap();
+                for (i, slot) in bins.as_mut_slice().iter_mut().enumerate() {
+                    *slot = ((i * 37 + 11) % nb) as u8;
+                }
+                let col = FeatureColumn::DenseU8 { bins };
+                let meta = make_meta(nb as u16, 0, false);
+                let mut ordered_gh = Vec::with_capacity(n_rows * k);
+                for i in 0..n_rows {
+                    let s = scales[i % scales.len()];
+                    for ch in 0..k {
+                        let g = if i == 0 && ch == 0 {
+                            (1u64 << 23) as f32
+                        } else {
+                            ((rng.next_f64() - 0.5) as f32) * s
+                        };
+                        let h = ((rng.next_f64() + 0.125) as f32) * s;
+                        ordered_gh.push(GradHess { grad: g, hess: h });
+                    }
+                }
+                let cell_sums = vec![HistBin::zero(); k];
+
+                // Contiguous oracle
+                let mut ref_hist = vec![HistBin::zero(); nb * k];
+                let mut ref_cnt = vec![0u32; nb];
+                build_vector_column_histogram_contiguous(
+                    &col,
+                    &meta,
+                    0..n_rows,
+                    &ordered_gh,
+                    k,
+                    &cell_sums,
+                    false,
+                    &mut ref_hist,
+                    &mut ref_cnt,
+                    KernelBackend::Scalar,
+                )
+                .unwrap();
+
+                for &bk in &backends[1..] {
+                    let mut got_hist = vec![HistBin::zero(); nb * k];
+                    let mut got_cnt = vec![0u32; nb];
+                    build_vector_column_histogram_contiguous(
+                        &col,
+                        &meta,
+                        0..n_rows,
+                        &ordered_gh,
+                        k,
+                        &cell_sums,
+                        false,
+                        &mut got_hist,
+                        &mut got_cnt,
+                        bk,
+                    )
+                    .unwrap();
+                    assert_eq!(got_cnt, ref_cnt, "contig cnt K={k} nb={nb} {bk:?}");
+                    for idx in 0..nb * k {
+                        assert_eq!(
+                            got_hist[idx].sum_grad.to_bits(),
+                            ref_hist[idx].sum_grad.to_bits(),
+                            "contig grad K={k} nb={nb} idx={idx} {bk:?}"
+                        );
+                        assert_eq!(
+                            got_hist[idx].sum_hess.to_bits(),
+                            ref_hist[idx].sum_hess.to_bits(),
+                            "contig hess K={k} nb={nb} idx={idx} {bk:?}"
+                        );
+                    }
+                }
+
+                // Indexed oracle (shuffled subset of length `n_rows - 5`)
+                let idx_len = n_rows - 5;
+                let indices: Vec<u32> = (0..idx_len)
+                    .map(|i| ((i * 29 + 3) % n_rows) as u32)
+                    .collect();
+                let mut ref_ihist = vec![HistBin::zero(); nb * k];
+                let mut ref_icnt = vec![0u32; nb];
+                build_vector_column_histogram_indexed(
+                    &col,
+                    &meta,
+                    &indices,
+                    false,
+                    &ordered_gh[..idx_len * k],
+                    k,
+                    &cell_sums,
+                    false,
+                    &mut ref_ihist,
+                    &mut ref_icnt,
+                    KernelBackend::Scalar,
+                )
+                .unwrap();
+
+                for &bk in &backends[1..] {
+                    let mut got_ihist = vec![HistBin::zero(); nb * k];
+                    let mut got_icnt = vec![0u32; nb];
+                    build_vector_column_histogram_indexed(
+                        &col,
+                        &meta,
+                        &indices,
+                        false,
+                        &ordered_gh[..idx_len * k],
+                        k,
+                        &cell_sums,
+                        false,
+                        &mut got_ihist,
+                        &mut got_icnt,
+                        bk,
+                    )
+                    .unwrap();
+                    assert_eq!(got_icnt, ref_icnt, "indexed cnt K={k} nb={nb} {bk:?}");
+                    for idx in 0..nb * k {
+                        assert_eq!(
+                            got_ihist[idx].sum_grad.to_bits(),
+                            ref_ihist[idx].sum_grad.to_bits(),
+                            "indexed grad K={k} nb={nb} idx={idx} {bk:?}"
+                        );
+                        assert_eq!(
+                            got_ihist[idx].sum_hess.to_bits(),
+                            ref_ihist[idx].sum_hess.to_bits(),
+                            "indexed hess K={k} nb={nb} idx={idx} {bk:?}"
+                        );
                     }
                 }
             }

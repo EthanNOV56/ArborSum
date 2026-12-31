@@ -9,6 +9,7 @@
 
 #![deny(unsafe_code)]
 
+use core::arch::x86_64::_mm512_and_si512;
 #[cfg(miri)]
 use core::arch::x86_64::_mm512_extractf64x4_pd;
 use core::arch::x86_64::{
@@ -21,11 +22,14 @@ use core::arch::x86_64::{
     _mm256_storeu_si256, _mm256_sub_epi32, _mm256_sub_pd, _mm512_add_epi32, _mm512_add_pd,
     _mm512_and_pd, _mm512_castpd256_pd512, _mm512_castpd512_pd256, _mm512_castsi512_pd,
     _mm512_cmplt_epu32_mask, _mm512_div_pd, _mm512_insertf64x4, _mm512_loadu_epi32,
-    _mm512_loadu_pd, _mm512_maskz_sub_pd, _mm512_mul_pd, _mm512_set_epi64, _mm512_set1_pd,
-    _mm512_setzero_pd, _mm512_storeu_epi32, _mm512_storeu_pd, _mm512_sub_pd,
+    _mm512_loadu_pd, _mm512_maskz_sub_pd, _mm512_mul_pd, _mm512_set_epi64, _mm512_set1_epi32,
+    _mm512_set1_epi64, _mm512_set1_pd, _mm512_setzero_pd, _mm512_setzero_si512,
+    _mm512_storeu_epi32, _mm512_storeu_pd, _mm512_sub_pd,
 };
 #[cfg(not(miri))]
-use core::arch::x86_64::{_mm512_cmp_pd_mask, _mm512_mask_cmp_pd_mask, _mm512_max_pd};
+use core::arch::x86_64::{
+    _mm512_cmp_pd_mask, _mm512_mask_cmp_pd_mask, _mm512_max_epu32, _mm512_max_epu64, _mm512_max_pd,
+};
 
 use crate::error::Result;
 use crate::kernels::histogram::{
@@ -1485,6 +1489,212 @@ pub(crate) fn subtract_histograms_in_place_avx512(
             built_counts,
         )
     }
+}
+
+// ============================================================================
+// Risk L2: 2-Op Unsigned Integer Max-Abs Finiteness Scan (`AVX-512F`, zero sNaN traps)
+// ============================================================================
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+fn load_f32_bits_x16_512(chunk: &[f32; 16]) -> __m512i {
+    let ptr = core::ptr::from_ref(chunk).cast::<i32>();
+    // SAFETY: `chunk` is a live shared reference to `[f32; 16]` (64 contiguous initialized bytes
+    // with full 64B provenance); `_mm512_loadu_epi32` imposes no 64-byte alignment requirement.
+    unsafe { _mm512_loadu_epi32(ptr) }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+fn load_f64_bits_x8_512(chunk: &[f64; 8]) -> __m512i {
+    let ptr = core::ptr::from_ref(chunk).cast::<i32>();
+    // SAFETY: `chunk` is a live shared reference to `[f64; 8]` (64 contiguous initialized bytes
+    // with full 64B provenance); `_mm512_loadu_epi32` imposes no 64-byte alignment requirement.
+    unsafe { _mm512_loadu_epi32(ptr) }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+fn store_u32_x16_512(dst: &mut [u32; 16], v: __m512i) {
+    let ptr = core::ptr::from_mut(dst).cast::<i32>();
+    // SAFETY: `dst` is a live exclusive reference to `[u32; 16]` (64 contiguous writable bytes
+    // with full 64B provenance); `_mm512_storeu_epi32` imposes no 64-byte alignment requirement.
+    unsafe { _mm512_storeu_epi32(ptr, v) };
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+#[allow(unsafe_code)]
+fn store_u64_x8_512(dst: &mut [u64; 8], v: __m512i) {
+    let ptr = core::ptr::from_mut(dst).cast::<i32>();
+    // SAFETY: `dst` is a live exclusive reference to `[u64; 8]` (64 contiguous writable bytes
+    // with full 64B provenance); `_mm512_storeu_epi32` imposes no 64-byte alignment requirement.
+    unsafe { _mm512_storeu_epi32(ptr, v) };
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+fn max_epu32_512(a: __m512i, b: __m512i) -> __m512i {
+    #[cfg(not(miri))]
+    {
+        _mm512_max_epu32(a, b)
+    }
+    #[cfg(miri)]
+    {
+        let mut va = [0u32; 16];
+        let mut vb = [0u32; 16];
+        store_u32_x16_512(&mut va, a);
+        store_u32_x16_512(&mut vb, b);
+        for i in 0..16 {
+            if vb[i] > va[i] {
+                va[i] = vb[i];
+            }
+        }
+        let ptr = core::ptr::from_ref(&va).cast::<i32>();
+        // SAFETY: `va` is a live `[u32; 16]` (64 initialized bytes, full 64B provenance).
+        #[allow(unsafe_code)]
+        unsafe {
+            _mm512_loadu_epi32(ptr)
+        }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+fn max_epu64_512(a: __m512i, b: __m512i) -> __m512i {
+    #[cfg(not(miri))]
+    {
+        _mm512_max_epu64(a, b)
+    }
+    #[cfg(miri)]
+    {
+        let mut va = [0u64; 8];
+        let mut vb = [0u64; 8];
+        store_u64_x8_512(&mut va, a);
+        store_u64_x8_512(&mut vb, b);
+        for i in 0..8 {
+            if vb[i] > va[i] {
+                va[i] = vb[i];
+            }
+        }
+        let ptr = core::ptr::from_ref(&va).cast::<i32>();
+        // SAFETY: `va` is a live `[u64; 8]` (64 initialized bytes, full 64B provenance).
+        #[allow(unsafe_code)]
+        unsafe {
+            _mm512_loadu_epi32(ptr)
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+fn block_all_finite_f32_avx512_inner(values: &[f32]) -> bool {
+    const ABS_MASK_F32: i32 = 0x7FFF_FFFF;
+    const MAX_FINITE_F32: u32 = 0x7F7F_FFFF;
+
+    let mask = _mm512_set1_epi32(ABS_MASK_F32);
+    let mut m0 = _mm512_setzero_si512();
+    let mut m1 = _mm512_setzero_si512();
+    let mut m2 = _mm512_setzero_si512();
+    let mut m3 = _mm512_setzero_si512();
+
+    let (chunks64, rem64) = values.as_chunks::<64>();
+    for c in chunks64 {
+        let v0 = _mm512_and_si512(load_f32_bits_x16_512((&c[0..16]).try_into().unwrap()), mask);
+        let v1 = _mm512_and_si512(
+            load_f32_bits_x16_512((&c[16..32]).try_into().unwrap()),
+            mask,
+        );
+        let v2 = _mm512_and_si512(
+            load_f32_bits_x16_512((&c[32..48]).try_into().unwrap()),
+            mask,
+        );
+        let v3 = _mm512_and_si512(
+            load_f32_bits_x16_512((&c[48..64]).try_into().unwrap()),
+            mask,
+        );
+        m0 = max_epu32_512(m0, v0);
+        m1 = max_epu32_512(m1, v1);
+        m2 = max_epu32_512(m2, v2);
+        m3 = max_epu32_512(m3, v3);
+    }
+
+    let (chunks16, tail) = rem64.as_chunks::<16>();
+    for c in chunks16 {
+        let v = _mm512_and_si512(load_f32_bits_x16_512(c), mask);
+        m0 = max_epu32_512(m0, v);
+    }
+
+    let m = max_epu32_512(max_epu32_512(m0, m1), max_epu32_512(m2, m3));
+    let mut lanes = [0u32; 16];
+    store_u32_x16_512(&mut lanes, m);
+    for lane in lanes {
+        if lane > MAX_FINITE_F32 {
+            return false;
+        }
+    }
+    tail.iter()
+        .all(|&v| (v.to_bits() & 0x7FFF_FFFF) <= MAX_FINITE_F32)
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512vl")]
+fn block_all_finite_f64_avx512_inner(values: &[f64]) -> bool {
+    const ABS_MASK_F64: i64 = 0x7FFF_FFFF_FFFF_FFFF_u64 as i64;
+    const MAX_FINITE_F64: u64 = 0x7FEF_FFFF_FFFF_FFFF;
+
+    let mask = _mm512_set1_epi64(ABS_MASK_F64);
+    let mut m0 = _mm512_setzero_si512();
+    let mut m1 = _mm512_setzero_si512();
+    let mut m2 = _mm512_setzero_si512();
+    let mut m3 = _mm512_setzero_si512();
+
+    let (chunks32, rem32) = values.as_chunks::<32>();
+    for c in chunks32 {
+        let v0 = _mm512_and_si512(load_f64_bits_x8_512((&c[0..8]).try_into().unwrap()), mask);
+        let v1 = _mm512_and_si512(load_f64_bits_x8_512((&c[8..16]).try_into().unwrap()), mask);
+        let v2 = _mm512_and_si512(load_f64_bits_x8_512((&c[16..24]).try_into().unwrap()), mask);
+        let v3 = _mm512_and_si512(load_f64_bits_x8_512((&c[24..32]).try_into().unwrap()), mask);
+        m0 = max_epu64_512(m0, v0);
+        m1 = max_epu64_512(m1, v1);
+        m2 = max_epu64_512(m2, v2);
+        m3 = max_epu64_512(m3, v3);
+    }
+
+    let (chunks8, tail) = rem32.as_chunks::<8>();
+    for c in chunks8 {
+        let v = _mm512_and_si512(load_f64_bits_x8_512(c), mask);
+        m0 = max_epu64_512(m0, v);
+    }
+
+    let m = max_epu64_512(max_epu64_512(m0, m1), max_epu64_512(m2, m3));
+    let mut lanes = [0u64; 8];
+    store_u64_x8_512(&mut lanes, m);
+    for lane in lanes {
+        if lane > MAX_FINITE_F64 {
+            return false;
+        }
+    }
+    tail.iter().all(|&v| v.is_finite())
+}
+
+/// Safe runtime-dispatched AVX-512 `f32` finiteness scan over a block.
+#[inline]
+#[allow(unsafe_code)]
+pub(crate) fn block_all_finite_f32_avx512(values: &[f32]) -> bool {
+    assert!(is_avx512_available());
+    // SAFETY: Runtime `avx512f+dq+vl` support was verified by the immediately preceding `assert!`.
+    unsafe { block_all_finite_f32_avx512_inner(values) }
+}
+
+/// Safe runtime-dispatched AVX-512 `f64` finiteness scan over a block.
+#[inline]
+#[allow(unsafe_code)]
+pub(crate) fn block_all_finite_f64_avx512(values: &[f64]) -> bool {
+    assert!(is_avx512_available());
+    // SAFETY: Runtime `avx512f+dq+vl` support was verified by the immediately preceding `assert!`.
+    unsafe { block_all_finite_f64_avx512_inner(values) }
 }
 
 #[cfg(test)]

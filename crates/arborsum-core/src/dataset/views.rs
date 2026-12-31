@@ -7,14 +7,39 @@
 #![deny(unsafe_code)]
 
 use core::ops::Range;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub use linearspan_core::Float as FloatElement;
 use linearspan_core::{CsrStorage, MatMut, MatRef};
 
 use crate::error::{ArborError, Result};
+use crate::kernels::{block_all_finite_f32, block_all_finite_f64};
 use crate::parallel::ThreadPool;
 use crate::synthetic::CsrMatrix;
+
+/// Block length for SIMD finiteness scanning (`512` native; `32` under Miri).
+#[cfg(not(miri))]
+const FINITE_BLOCK_LEN: usize = 512;
+#[cfg(miri)]
+const FINITE_BLOCK_LEN: usize = 32;
+
+/// Minimum slice length for runtime-dispatched AVX2/AVX-512 finiteness scanning.
+#[cfg(not(miri))]
+const SIMD_FINITE_THRESHOLD: usize = 16_384;
+#[cfg(miri)]
+const SIMD_FINITE_THRESHOLD: usize = 64;
+
+/// Minimum slice length for parallel earliest-index finiteness scanning when a [`ThreadPool`] is provided.
+#[cfg(not(miri))]
+const PARALLEL_FINITE_THRESHOLD: usize = 65_536;
+#[cfg(miri)]
+const PARALLEL_FINITE_THRESHOLD: usize = 128;
+
+/// Minimum block grain per worker in parallel finiteness scanning (`16 * 512 = 8,192` elems native).
+#[cfg(not(miri))]
+const PARALLEL_FINITE_MIN_BLOCKS: usize = 16;
+#[cfg(miri)]
+const PARALLEL_FINITE_MIN_BLOCKS: usize = 2;
 
 /// Minimum matrix cells before parallelizing upfront `±inf` validation across [`ThreadPool`].
 #[cfg(not(miri))]
@@ -94,34 +119,168 @@ pub fn check_slice_shape(
 
 /// Validates that every `f64` entry in `values` is finite (`!is_nan() && !is_infinite()`),
 /// returning [`ArborError::InvalidFloat`] at the earliest offending index with its exact value.
+///
+/// Uses `LinearSpan` directly on small slices (`< 16,384`) and runtime-dispatched AVX2/AVX-512
+/// 2-op unsigned integer max-abs block scans on larger slices (`>= 16,384`).
 #[inline]
 pub fn validate_finite_slice_f64(context: &'static str, values: &[f64]) -> Result<()> {
-    linearspan_core::validate_finite_slice_named(context, values).map_err(|error| {
-        if let linearspan_core::Error::NonFiniteInput { index, .. } = error {
-            return ArborError::InvalidFloat {
+    validate_finite_slice_f64_with_pool(context, values, None)
+}
+
+/// Pool-aware counterpart to [`validate_finite_slice_f64`], parallelizing across `pool` when
+/// `values.len() >= 65_536` and `pool.num_threads() > 1` while guaranteeing bit-identical
+/// earliest-offending-index reporting (`1T == NT`).
+pub fn validate_finite_slice_f64_with_pool(
+    context: &'static str,
+    values: &[f64],
+    pool: Option<&ThreadPool>,
+) -> Result<()> {
+    if values.len() < SIMD_FINITE_THRESHOLD {
+        return linearspan_core::validate_finite_slice_named(context, values).map_err(|error| {
+            if let linearspan_core::Error::NonFiniteInput { index, .. } = error {
+                return ArborError::InvalidFloat {
+                    context,
+                    index,
+                    value: values[index],
+                };
+            }
+            ArborError::matrix(context, error)
+        });
+    }
+
+    let num_blocks = values.len().div_ceil(FINITE_BLOCK_LEN);
+    if let Some(pool) =
+        pool.filter(|p| p.num_threads() > 1 && values.len() >= PARALLEL_FINITE_THRESHOLD)
+    {
+        let earliest = AtomicUsize::new(usize::MAX);
+        pool.for_each_range(num_blocks, PARALLEL_FINITE_MIN_BLOCKS, |blk_range| {
+            for b in blk_range {
+                let b_start = b * FINITE_BLOCK_LEN;
+                if b_start >= earliest.load(Ordering::Relaxed) {
+                    break;
+                }
+                let b_end = (b_start + FINITE_BLOCK_LEN).min(values.len());
+                if !block_all_finite_f64(&values[b_start..b_end]) {
+                    for (off, &v) in values[b_start..b_end].iter().enumerate() {
+                        if !v.is_finite() {
+                            earliest.fetch_min(b_start + off, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        let idx = earliest.load(Ordering::Relaxed);
+        if idx != usize::MAX {
+            return Err(ArborError::InvalidFloat {
                 context,
-                index,
-                value: values[index],
-            };
+                index: idx,
+                value: values[idx],
+            });
         }
-        ArborError::matrix(context, error)
-    })
+        return Ok(());
+    }
+
+    for b in 0..num_blocks {
+        let b_start = b * FINITE_BLOCK_LEN;
+        let b_end = (b_start + FINITE_BLOCK_LEN).min(values.len());
+        if !block_all_finite_f64(&values[b_start..b_end]) {
+            for (off, &v) in values[b_start..b_end].iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(ArborError::InvalidFloat {
+                        context,
+                        index: b_start + off,
+                        value: v,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validates that every `f32` entry in `values` is finite (`!is_nan() && !is_infinite()`),
 /// returning [`ArborError::InvalidFloat`] at the earliest offending index with its exact value.
+///
+/// Uses `LinearSpan` directly on small slices (`< 16,384`) and runtime-dispatched AVX2/AVX-512
+/// 2-op unsigned integer max-abs block scans on larger slices (`>= 16,384`).
 #[inline]
 pub fn validate_finite_slice_f32(context: &'static str, values: &[f32]) -> Result<()> {
-    linearspan_core::validate_finite_slice_f32_named(context, values).map_err(|error| {
-        if let linearspan_core::Error::NonFiniteInput { index, .. } = error {
-            return ArborError::InvalidFloat {
+    validate_finite_slice_f32_with_pool(context, values, None)
+}
+
+/// Pool-aware counterpart to [`validate_finite_slice_f32`], parallelizing across `pool` when
+/// `values.len() >= 65_536` and `pool.num_threads() > 1` while guaranteeing bit-identical
+/// earliest-offending-index reporting (`1T == NT`).
+pub fn validate_finite_slice_f32_with_pool(
+    context: &'static str,
+    values: &[f32],
+    pool: Option<&ThreadPool>,
+) -> Result<()> {
+    if values.len() < SIMD_FINITE_THRESHOLD {
+        return linearspan_core::validate_finite_slice_f32_named(context, values).map_err(
+            |error| {
+                if let linearspan_core::Error::NonFiniteInput { index, .. } = error {
+                    return ArborError::InvalidFloat {
+                        context,
+                        index,
+                        value: f64::from(values[index]),
+                    };
+                }
+                ArborError::matrix(context, error)
+            },
+        );
+    }
+
+    let num_blocks = values.len().div_ceil(FINITE_BLOCK_LEN);
+    if let Some(pool) =
+        pool.filter(|p| p.num_threads() > 1 && values.len() >= PARALLEL_FINITE_THRESHOLD)
+    {
+        let earliest = AtomicUsize::new(usize::MAX);
+        pool.for_each_range(num_blocks, PARALLEL_FINITE_MIN_BLOCKS, |blk_range| {
+            for b in blk_range {
+                let b_start = b * FINITE_BLOCK_LEN;
+                if b_start >= earliest.load(Ordering::Relaxed) {
+                    break;
+                }
+                let b_end = (b_start + FINITE_BLOCK_LEN).min(values.len());
+                if !block_all_finite_f32(&values[b_start..b_end]) {
+                    for (off, &v) in values[b_start..b_end].iter().enumerate() {
+                        if !v.is_finite() {
+                            earliest.fetch_min(b_start + off, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        let idx = earliest.load(Ordering::Relaxed);
+        if idx != usize::MAX {
+            return Err(ArborError::InvalidFloat {
                 context,
-                index,
-                value: f64::from(values[index]),
-            };
+                index: idx,
+                value: f64::from(values[idx]),
+            });
         }
-        ArborError::matrix(context, error)
-    })
+        return Ok(());
+    }
+
+    for b in 0..num_blocks {
+        let b_start = b * FINITE_BLOCK_LEN;
+        let b_end = (b_start + FINITE_BLOCK_LEN).min(values.len());
+        if !block_all_finite_f32(&values[b_start..b_end]) {
+            for (off, &v) in values[b_start..b_end].iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(ArborError::InvalidFloat {
+                        context,
+                        index: b_start + off,
+                        value: f64::from(v),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Native-width finiteness fast-reject before checking infinity, avoiding `f32 -> f64`
@@ -1894,5 +2053,126 @@ pub(crate) mod test_helpers {
             indptr.push(values.len());
         }
         (indptr, indices, values)
+    }
+}
+
+#[cfg(test)]
+mod finite_simd_tests {
+    use super::*;
+
+    #[test]
+    fn validate_finite_slice_simd_and_parallel_earliest_index_oracle() {
+        let pool_1t = ThreadPool::new(1).unwrap();
+        let pool_4t = ThreadPool::new(4).unwrap();
+        let n = if cfg!(miri) { 195usize } else { 70_003usize };
+
+        // 1. All finite including extreme scales (`1e-50`, `1e13`, `±0.0`, subnormals, `MAX`/`MIN`).
+        let mut f64_ok = vec![1.0_f64; n];
+        f64_ok[0] = -0.0;
+        f64_ok[1] = f64::from_bits(1);
+        f64_ok[2] = 1e-50;
+        f64_ok[3] = 1e13;
+        f64_ok[4] = f64::MAX;
+        f64_ok[5] = f64::MIN;
+        f64_ok[n - 1] = f64::from_bits(0x7FEF_FFFF_FFFF_FFFF);
+        assert!(validate_finite_slice_f64("ok64", &f64_ok).is_ok());
+        assert!(validate_finite_slice_f64_with_pool("ok64", &f64_ok, Some(&pool_1t)).is_ok());
+        assert!(validate_finite_slice_f64_with_pool("ok64", &f64_ok, Some(&pool_4t)).is_ok());
+
+        let mut f32_ok = vec![1.0_f32; n];
+        f32_ok[0] = -0.0;
+        f32_ok[1] = f32::from_bits(1);
+        f32_ok[2] = 1e-35;
+        f32_ok[3] = 1e13;
+        f32_ok[4] = f32::MAX;
+        f32_ok[5] = f32::MIN;
+        f32_ok[n - 1] = f32::from_bits(0x7F7F_FFFF);
+        assert!(validate_finite_slice_f32("ok32", &f32_ok).is_ok());
+        assert!(validate_finite_slice_f32_with_pool("ok32", &f32_ok, Some(&pool_1t)).is_ok());
+        assert!(validate_finite_slice_f32_with_pool("ok32", &f32_ok, Some(&pool_4t)).is_ok());
+
+        // 2. Adversarial non-finite values at every lane offset, block boundary, and multi-hit pair.
+        let bad_f64s: [f64; 5] = [
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::from_bits(0x7FF0_0000_0000_0001), // low-bit-only sNaN (tests AVX2 upper-dword mask!)
+            f64::from_bits(0xFFF8_0000_0000_0001), // negative qNaN
+        ];
+        let bad_f32s: [f32; 5] = [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0x7F80_0001), // sNaN
+            f32::from_bits(0xFFC0_0001), // negative qNaN
+        ];
+
+        let mut positions = vec![
+            0usize,
+            1,
+            7,
+            8,
+            15,
+            FINITE_BLOCK_LEN - 1,
+            FINITE_BLOCK_LEN,
+            FINITE_BLOCK_LEN + 1,
+            n - 2,
+            n - 1,
+        ];
+        if !cfg!(miri) {
+            for lane in 0..16 {
+                positions.push(FINITE_BLOCK_LEN * 3 + lane);
+            }
+        }
+
+        for (k, &pos_a) in positions.iter().enumerate() {
+            let v64 = bad_f64s[k % bad_f64s.len()];
+            let v32 = bad_f32s[k % bad_f32s.len()];
+            let pos_b = (pos_a + FINITE_BLOCK_LEN + 3).min(n - 1);
+
+            let mut s64 = f64_ok.clone();
+            s64[pos_a] = v64;
+            if pos_b > pos_a {
+                s64[pos_b] = f64::NEG_INFINITY;
+            }
+            for res in [
+                validate_finite_slice_f64("bad64", &s64),
+                validate_finite_slice_f64_with_pool("bad64", &s64, Some(&pool_1t)),
+                validate_finite_slice_f64_with_pool("bad64", &s64, Some(&pool_4t)),
+            ] {
+                match res {
+                    Err(ArborError::InvalidFloat { index, value, .. }) => {
+                        assert_eq!(index, pos_a, "f64 earliest index mismatch");
+                        assert_eq!(value.is_nan(), v64.is_nan());
+                        if !v64.is_nan() {
+                            assert_eq!(value.to_bits(), v64.to_bits());
+                        }
+                    }
+                    other => panic!("expected InvalidFloat at {pos_a}, got {other:?}"),
+                }
+            }
+
+            let mut s32 = f32_ok.clone();
+            s32[pos_a] = v32;
+            if pos_b > pos_a {
+                s32[pos_b] = f32::INFINITY;
+            }
+            for res in [
+                validate_finite_slice_f32("bad32", &s32),
+                validate_finite_slice_f32_with_pool("bad32", &s32, Some(&pool_1t)),
+                validate_finite_slice_f32_with_pool("bad32", &s32, Some(&pool_4t)),
+            ] {
+                match res {
+                    Err(ArborError::InvalidFloat { index, value, .. }) => {
+                        assert_eq!(index, pos_a, "f32 earliest index mismatch");
+                        assert_eq!(value.is_nan(), v32.is_nan());
+                        if !v32.is_nan() {
+                            assert_eq!(value.to_bits(), f64::from(v32).to_bits());
+                        }
+                    }
+                    other => panic!("expected InvalidFloat at {pos_a}, got {other:?}"),
+                }
+            }
+        }
     }
 }

@@ -20,15 +20,20 @@ use crate::partition::scalar::{
 };
 #[cfg(target_arch = "x86_64")]
 use crate::partition::simd_x86::{
-    compress_block_from_bitmap_avx2, eval_bundled_dense_u8_block_avx2,
-    eval_bundled_dense_u16_block_avx2, eval_dense_u4_block_avx2, eval_dense_u8_block_avx2,
-    eval_dense_u16_block_avx2, partition_bundled_dense_u8_inplace_left_avx2,
-    partition_bundled_dense_u16_inplace_left_avx2, partition_dense_u4_inplace_left_avx2,
-    partition_dense_u8_inplace_left_avx2, partition_dense_u16_inplace_left_avx2,
+    compress_block_from_bitmap_avx2, compress_block_from_bitmap_avx512,
+    eval_bundled_dense_u8_block_avx2, eval_bundled_dense_u8_block_avx512,
+    eval_bundled_dense_u16_block_avx2, eval_bundled_dense_u16_block_avx512,
+    eval_dense_u4_block_avx2, eval_dense_u4_block_avx512, eval_dense_u8_block_avx2,
+    eval_dense_u8_block_avx512, eval_dense_u16_block_avx2, eval_dense_u16_block_avx512,
+    partition_bundled_dense_u8_inplace_left_avx2, partition_bundled_dense_u8_inplace_left_avx512,
+    partition_bundled_dense_u16_inplace_left_avx2, partition_bundled_dense_u16_inplace_left_avx512,
+    partition_dense_u4_inplace_left_avx2, partition_dense_u4_inplace_left_avx512,
+    partition_dense_u8_inplace_left_avx2, partition_dense_u8_inplace_left_avx512,
+    partition_dense_u16_inplace_left_avx2, partition_dense_u16_inplace_left_avx512,
 };
 use crate::partition::{
     BundledSubFeatureWindow, NodeRange, PartitionBackend, PartitionColumn, PartitionEvalError,
-    ScatterCursor, SplitDecision, is_avx2_available,
+    ScatterCursor, SplitDecision, is_avx2_available, is_partition_avx512_available,
 };
 
 /// Number of 512-row decision blocks grouped into one dynamic chunk in fast non-deterministic mode
@@ -333,7 +338,7 @@ impl DataPartition {
                 reason: format!("must be 0 or 1, got {src_side}"),
             });
         }
-        let use_avx2 = resolve_use_avx2(self.backend)?;
+        let backend = resolve_partition_backend(self.backend)?;
         determinism.validate()?;
         column.validate()?;
 
@@ -407,18 +412,17 @@ impl DataPartition {
             || (!determinism.deterministic && range.len <= FAST_SERIAL_THRESHOLD);
 
         if run_serial {
-            let (l, r) =
-                split_serial_on_side(indices, range, src_side, column, decision, use_avx2)?;
+            let (l, r) = split_serial_on_side(indices, range, src_side, column, decision, backend)?;
             return Ok((l, r, src_side));
         }
 
         if determinism.deterministic {
             self.split_parallel_deterministic_with_side(
-                indices, range, src_side, column, decision, pool, use_avx2,
+                indices, range, src_side, column, decision, pool, backend,
             )
         } else {
             self.split_parallel_fast_with_side(
-                indices, range, src_side, column, decision, pool, use_avx2,
+                indices, range, src_side, column, decision, pool, backend,
             )
         }
     }
@@ -477,7 +481,7 @@ impl DataPartition {
         column: PartitionColumn<'_>,
         decision: SplitDecision<'_>,
         pool: &ThreadPool,
-        use_avx2: bool,
+        backend: ResolvedPartitionBackend,
     ) -> Result<(NodeRange, NodeRange, u8)> {
         let num_blocks = range.len.div_ceil(DECISION_BLOCK_ROWS);
         let lut = build_column_u8_lut(column, decision);
@@ -503,7 +507,7 @@ impl DataPartition {
                     let row_start = b * DECISION_BLOCK_ROWS;
                     let row_end = (row_start + DECISION_BLOCK_ROWS).min(range.len);
                     let slice = &src_range[row_start..row_end];
-                    match eval_block_dispatch(slice, column, decision, &lut, use_avx2) {
+                    match eval_block_dispatch(slice, column, decision, &lut, backend) {
                         Ok((words, left_cnt)) => {
                             store_decision_block(&decision_blocks[b], &words);
                             block_left_counts[b].store(left_cnt, Ordering::Relaxed);
@@ -595,7 +599,7 @@ impl DataPartition {
                         let slice = &src_range[row_start..row_end];
                         let words = load_decision_block(&decision_blocks[b]);
                         let block_left = usize::from(block_left_counts[b].load(Ordering::Relaxed));
-                        compress_block_dispatch(slice, &words, block_left, &mut cursor, use_avx2);
+                        compress_block_dispatch(slice, &words, block_left, &mut cursor, backend);
                     }
                     debug_assert_eq!(cursor.n_left, cursor.left_out.len());
                     debug_assert_eq!(cursor.n_right, cursor.right_out.len());
@@ -621,7 +625,7 @@ impl DataPartition {
         column: PartitionColumn<'_>,
         decision: SplitDecision<'_>,
         pool: &ThreadPool,
-        use_avx2: bool,
+        backend: ResolvedPartitionBackend,
     ) -> Result<(NodeRange, NodeRange, u8)> {
         let num_threads = pool.num_threads();
         let num_blocks = range.len.div_ceil(DECISION_BLOCK_ROWS);
@@ -657,7 +661,7 @@ impl DataPartition {
                             let row_start = b * DECISION_BLOCK_ROWS;
                             let row_end = (row_start + DECISION_BLOCK_ROWS).min(range.len);
                             let slice = &src_range[row_start..row_end];
-                            match eval_block_dispatch(slice, column, decision, &lut, use_avx2) {
+                            match eval_block_dispatch(slice, column, decision, &lut, backend) {
                                 Ok((words, left_cnt)) => {
                                     store_decision_block(&decision_blocks[b], &words);
                                     block_left_counts[b].store(left_cnt, Ordering::Relaxed);
@@ -763,7 +767,7 @@ impl DataPartition {
                                     &words,
                                     block_left,
                                     &mut cursor,
-                                    use_avx2,
+                                    backend,
                                 );
                             }
                         }
@@ -803,23 +807,57 @@ fn side_slices_mut(indices: &mut DoubleIndexBuf, src_side: u8) -> (&mut [u32], &
     }
 }
 
-/// Resolves whether AVX2 should be used for this split call, rejecting explicit `Avx2` requests
-/// on non-AVX2 or Miri targets.
+/// Concrete runtime-resolved partition execution backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResolvedPartitionBackend {
+    Scalar,
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+    #[cfg(target_arch = "x86_64")]
+    Avx512,
+}
+
+/// Resolves the concrete partition backend for this split call, rejecting explicit `Avx2` or
+/// `Avx512` requests when unsupported on the current target/runtime.
 #[inline]
-fn resolve_use_avx2(backend: PartitionBackend) -> Result<bool> {
+pub(crate) fn resolve_partition_backend(
+    backend: PartitionBackend,
+) -> Result<ResolvedPartitionBackend> {
     match backend {
-        PartitionBackend::Auto => Ok(is_avx2_available()),
-        PartitionBackend::Scalar => Ok(false),
-        PartitionBackend::Avx2 => {
-            if is_avx2_available() {
-                Ok(true)
-            } else {
-                Err(ArborError::InvalidConfig {
-                    field: "backend",
-                    reason: "PartitionBackend::Avx2 requested, but AVX2 is unavailable on this target/runtime"
-                        .to_string(),
-                })
+        PartitionBackend::Auto => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_partition_avx512_available() {
+                    return Ok(ResolvedPartitionBackend::Avx512);
+                }
+                if is_avx2_available() {
+                    return Ok(ResolvedPartitionBackend::Avx2);
+                }
             }
+            Ok(ResolvedPartitionBackend::Scalar)
+        }
+        PartitionBackend::Scalar => Ok(ResolvedPartitionBackend::Scalar),
+        PartitionBackend::Avx2 => {
+            #[cfg(target_arch = "x86_64")]
+            if is_avx2_available() {
+                return Ok(ResolvedPartitionBackend::Avx2);
+            }
+            Err(ArborError::InvalidConfig {
+                field: "backend",
+                reason: "PartitionBackend::Avx2 requested, but AVX2 is unavailable on this target/runtime"
+                    .to_string(),
+            })
+        }
+        PartitionBackend::Avx512 => {
+            #[cfg(target_arch = "x86_64")]
+            if is_partition_avx512_available() {
+                return Ok(ResolvedPartitionBackend::Avx512);
+            }
+            Err(ArborError::InvalidConfig {
+                field: "backend",
+                reason: "PartitionBackend::Avx512 requested, but AVX-512 (F+DQ+VL+BW) is unavailable on this target/runtime"
+                    .to_string(),
+            })
         }
     }
 }
@@ -856,7 +894,7 @@ fn split_serial_on_side(
     src_side: u8,
     column: PartitionColumn<'_>,
     decision: SplitDecision<'_>,
-    use_avx2: bool,
+    backend: ResolvedPartitionBackend,
 ) -> Result<(NodeRange, NodeRange)> {
     let (src_all, dst_all) = side_slices_mut(indices, src_side);
     let active = &mut src_all[range.as_range()];
@@ -876,7 +914,7 @@ fn split_serial_on_side(
                 packed_bins,
                 num_bins,
                 decision,
-                use_avx2,
+                backend,
             )?;
             if n_right > 0 {
                 active[n_left..range.len].copy_from_slice(&scratch[..n_right]);
@@ -888,7 +926,7 @@ fn split_serial_on_side(
         }
         PartitionColumn::DenseU8 { bins, .. } => {
             let (n_left, n_right) =
-                partition_dense_u8_dispatch(active, scratch, bins, decision, use_avx2)?;
+                partition_dense_u8_dispatch(active, scratch, bins, decision, backend)?;
             if n_right > 0 {
                 active[n_left..range.len].copy_from_slice(&scratch[..n_right]);
             }
@@ -899,7 +937,7 @@ fn split_serial_on_side(
         }
         PartitionColumn::DenseU16 { bins, num_bins } => {
             let (n_left, n_right) =
-                partition_dense_u16_dispatch(active, scratch, bins, num_bins, decision, use_avx2)?;
+                partition_dense_u16_dispatch(active, scratch, bins, num_bins, decision, backend)?;
             if n_right > 0 {
                 active[n_left..range.len].copy_from_slice(&scratch[..n_right]);
             }
@@ -966,7 +1004,7 @@ fn split_serial_on_side(
                 bins,
                 &lut,
                 window.total_bundle_bins,
-                use_avx2,
+                backend,
             )?;
             if n_right > 0 {
                 active[n_left..range.len].copy_from_slice(&scratch[..n_right]);
@@ -1015,7 +1053,7 @@ fn split_serial_on_side(
         }
         PartitionColumn::BundledDenseU16 { bins, window } => {
             let (n_left, n_right) = partition_bundled_dense_u16_dispatch(
-                active, scratch, bins, window, decision, use_avx2,
+                active, scratch, bins, window, decision, backend,
             )?;
             if n_right > 0 {
                 active[n_left..range.len].copy_from_slice(&scratch[..n_right]);
@@ -1069,28 +1107,36 @@ fn partition_dense_u4_dispatch(
     packed_bins: &[u8],
     num_bins: u16,
     decision: SplitDecision<'_>,
-    use_avx2: bool,
+    backend: ResolvedPartitionBackend,
 ) -> Result<(usize, usize)> {
-    #[cfg(target_arch = "x86_64")]
-    if use_avx2 {
-        return partition_dense_u4_inplace_left_avx2(
+    match backend {
+        #[cfg(target_arch = "x86_64")]
+        ResolvedPartitionBackend::Avx512 => partition_dense_u4_inplace_left_avx512(
             active,
             right_scratch,
             num_rows,
             packed_bins,
             num_bins,
             decision,
-        );
+        ),
+        #[cfg(target_arch = "x86_64")]
+        ResolvedPartitionBackend::Avx2 => partition_dense_u4_inplace_left_avx2(
+            active,
+            right_scratch,
+            num_rows,
+            packed_bins,
+            num_bins,
+            decision,
+        ),
+        ResolvedPartitionBackend::Scalar => partition_dense_u4_inplace_left_scalar(
+            active,
+            right_scratch,
+            num_rows,
+            packed_bins,
+            num_bins,
+            decision,
+        ),
     }
-    let _ = use_avx2;
-    partition_dense_u4_inplace_left_scalar(
-        active,
-        right_scratch,
-        num_rows,
-        packed_bins,
-        num_bins,
-        decision,
-    )
 }
 
 #[inline]
@@ -1099,14 +1145,21 @@ fn partition_dense_u8_dispatch(
     right_scratch: &mut [u32],
     bins: &[u8],
     decision: SplitDecision<'_>,
-    use_avx2: bool,
+    backend: ResolvedPartitionBackend,
 ) -> Result<(usize, usize)> {
-    #[cfg(target_arch = "x86_64")]
-    if use_avx2 {
-        return partition_dense_u8_inplace_left_avx2(active, right_scratch, bins, decision);
+    match backend {
+        #[cfg(target_arch = "x86_64")]
+        ResolvedPartitionBackend::Avx512 => {
+            partition_dense_u8_inplace_left_avx512(active, right_scratch, bins, decision)
+        }
+        #[cfg(target_arch = "x86_64")]
+        ResolvedPartitionBackend::Avx2 => {
+            partition_dense_u8_inplace_left_avx2(active, right_scratch, bins, decision)
+        }
+        ResolvedPartitionBackend::Scalar => {
+            partition_dense_u8_inplace_left_scalar(active, right_scratch, bins, decision)
+        }
     }
-    let _ = use_avx2;
-    partition_dense_u8_inplace_left_scalar(active, right_scratch, bins, decision)
 }
 
 #[inline]
@@ -1116,20 +1169,33 @@ fn partition_bundled_dense_u8_dispatch(
     bins: &[u8],
     lut: &[u64; 4],
     total_bundle_bins: u16,
-    use_avx2: bool,
+    backend: ResolvedPartitionBackend,
 ) -> Result<(usize, usize)> {
-    #[cfg(target_arch = "x86_64")]
-    if use_avx2 {
-        return partition_bundled_dense_u8_inplace_left_avx2(
+    match backend {
+        #[cfg(target_arch = "x86_64")]
+        ResolvedPartitionBackend::Avx512 => partition_bundled_dense_u8_inplace_left_avx512(
             active,
             right_scratch,
             bins,
             lut,
             total_bundle_bins,
-        );
+        ),
+        #[cfg(target_arch = "x86_64")]
+        ResolvedPartitionBackend::Avx2 => partition_bundled_dense_u8_inplace_left_avx2(
+            active,
+            right_scratch,
+            bins,
+            lut,
+            total_bundle_bins,
+        ),
+        ResolvedPartitionBackend::Scalar => partition_dense_u8_lut_inplace_left_scalar(
+            active,
+            right_scratch,
+            bins,
+            lut,
+            total_bundle_bins,
+        ),
     }
-    let _ = use_avx2;
-    partition_dense_u8_lut_inplace_left_scalar(active, right_scratch, bins, lut, total_bundle_bins)
 }
 
 #[inline]
@@ -1139,22 +1205,23 @@ fn partition_dense_u16_dispatch(
     bins: &[u16],
     num_bins: u16,
     decision: SplitDecision<'_>,
-    use_avx2: bool,
+    backend: ResolvedPartitionBackend,
 ) -> Result<(usize, usize)> {
-    #[cfg(target_arch = "x86_64")]
-    if use_avx2 {
-        return partition_dense_u16_inplace_left_avx2(
-            active,
-            right_scratch,
-            bins,
-            num_bins,
-            decision,
-        );
+    match backend {
+        #[cfg(target_arch = "x86_64")]
+        ResolvedPartitionBackend::Avx512 => {
+            partition_dense_u16_inplace_left_avx512(active, right_scratch, bins, num_bins, decision)
+        }
+        #[cfg(target_arch = "x86_64")]
+        ResolvedPartitionBackend::Avx2 => {
+            partition_dense_u16_inplace_left_avx2(active, right_scratch, bins, num_bins, decision)
+        }
+        ResolvedPartitionBackend::Scalar => {
+            partition_dense_u16_inplace_left_scalar(active, right_scratch, bins, num_bins, |b| {
+                decision.eval_bin(b)
+            })
+        }
     }
-    let _ = use_avx2;
-    partition_dense_u16_inplace_left_scalar(active, right_scratch, bins, num_bins, |b| {
-        decision.eval_bin(b)
-    })
 }
 
 #[inline]
@@ -1164,37 +1231,44 @@ fn partition_bundled_dense_u16_dispatch(
     bins: &[u16],
     window: BundledSubFeatureWindow,
     decision: SplitDecision<'_>,
-    use_avx2: bool,
+    backend: ResolvedPartitionBackend,
 ) -> Result<(usize, usize)> {
-    #[cfg(target_arch = "x86_64")]
-    if use_avx2 {
-        return partition_bundled_dense_u16_inplace_left_avx2(
+    match backend {
+        #[cfg(target_arch = "x86_64")]
+        ResolvedPartitionBackend::Avx512 => partition_bundled_dense_u16_inplace_left_avx512(
             active,
             right_scratch,
             bins,
             window,
             decision,
-        );
+        ),
+        #[cfg(target_arch = "x86_64")]
+        ResolvedPartitionBackend::Avx2 => partition_bundled_dense_u16_inplace_left_avx2(
+            active,
+            right_scratch,
+            bins,
+            window,
+            decision,
+        ),
+        ResolvedPartitionBackend::Scalar => partition_dense_u16_inplace_left_scalar(
+            active,
+            right_scratch,
+            bins,
+            window.total_bundle_bins,
+            |eb| decision.eval_bin(window.decode_bin(eb)),
+        ),
     }
-    let _ = use_avx2;
-    partition_dense_u16_inplace_left_scalar(
-        active,
-        right_scratch,
-        bins,
-        window.total_bundle_bins,
-        |eb| decision.eval_bin(window.decode_bin(eb)),
-    )
 }
 
-/// Evaluates one `<= 512`-row decision bitmap block, returning a zero-allocation
-/// [`PartitionEvalError`] so workers avoid formatting strings inside parallel epochs.
+/// Evaluates one `<= 512`-row decision bitmap block (`left_bits`: `bit == 1` => LEFT), returning
+/// a zero-allocation [`PartitionEvalError`] so workers avoid formatting strings inside parallel epochs.
 #[inline]
-fn eval_block_dispatch(
+pub(crate) fn eval_block_dispatch(
     indices: &[u32],
     column: PartitionColumn<'_>,
     decision: SplitDecision<'_>,
     lut: &[u64; 4],
-    use_avx2: bool,
+    backend: ResolvedPartitionBackend,
 ) -> core::result::Result<([u64; 8], u16), PartitionEvalError> {
     match column {
         PartitionColumn::Trivial { .. } => unreachable!("Trivial handled before parallel dispatch"),
@@ -1202,24 +1276,27 @@ fn eval_block_dispatch(
             num_rows,
             packed_bins,
             num_bins,
-        } => {
+        } => match backend {
             #[cfg(target_arch = "x86_64")]
-            if use_avx2 {
-                return eval_dense_u4_block_avx2(
-                    indices,
-                    num_rows,
-                    packed_bins,
-                    num_bins,
-                    decision,
-                );
+            ResolvedPartitionBackend::Avx512 => {
+                eval_dense_u4_block_avx512(indices, num_rows, packed_bins, num_bins, decision)
             }
-            let _ = use_avx2;
-            eval_dense_u4_block_scalar(indices, num_rows, packed_bins, num_bins, decision)
-        }
-        PartitionColumn::DenseU8 { bins, .. } => {
             #[cfg(target_arch = "x86_64")]
-            if use_avx2 {
-                return eval_dense_u8_block_avx2(indices, bins, decision, lut).map_err(|_| {
+            ResolvedPartitionBackend::Avx2 => {
+                eval_dense_u4_block_avx2(indices, num_rows, packed_bins, num_bins, decision)
+            }
+            ResolvedPartitionBackend::Scalar => {
+                eval_dense_u4_block_scalar(indices, num_rows, packed_bins, num_bins, decision)
+            }
+        },
+        PartitionColumn::DenseU8 { bins, .. } => match backend {
+            #[cfg(target_arch = "x86_64")]
+            ResolvedPartitionBackend::Avx512 => {
+                eval_dense_u8_block_avx512(indices, bins, decision, lut)
+            }
+            #[cfg(target_arch = "x86_64")]
+            ResolvedPartitionBackend::Avx2 => {
+                eval_dense_u8_block_avx2(indices, bins, decision, lut).map_err(|_| {
                     let num_rows = bins.len();
                     for &rid in indices {
                         if (rid as usize) >= num_rows {
@@ -1227,19 +1304,23 @@ fn eval_block_dispatch(
                         }
                     }
                     PartitionEvalError::OobIndex(indices.first().copied().unwrap_or(u32::MAX))
-                });
+                })
             }
-            let _ = use_avx2;
-            eval_dense_u8_block_scalar(indices, bins, lut)
-        }
-        PartitionColumn::DenseU16 { bins, num_bins } => {
+            ResolvedPartitionBackend::Scalar => eval_dense_u8_block_scalar(indices, bins, lut),
+        },
+        PartitionColumn::DenseU16 { bins, num_bins } => match backend {
             #[cfg(target_arch = "x86_64")]
-            if use_avx2 {
-                return eval_dense_u16_block_avx2(indices, bins, num_bins, decision);
+            ResolvedPartitionBackend::Avx512 => {
+                eval_dense_u16_block_avx512(indices, bins, num_bins, decision)
             }
-            let _ = use_avx2;
-            eval_dense_u16_block_scalar(indices, bins, num_bins, |b| decision.eval_bin(b))
-        }
+            #[cfg(target_arch = "x86_64")]
+            ResolvedPartitionBackend::Avx2 => {
+                eval_dense_u16_block_avx2(indices, bins, num_bins, decision)
+            }
+            ResolvedPartitionBackend::Scalar => {
+                eval_dense_u16_block_scalar(indices, bins, num_bins, |b| decision.eval_bin(b))
+            }
+        },
         PartitionColumn::SparseU8 {
             num_rows,
             row_indices,
@@ -1274,19 +1355,19 @@ fn eval_block_dispatch(
                 |_, b| Ok(decision.eval_bin(b)),
             )
         }
-        PartitionColumn::BundledDenseU8 { bins, window } => {
+        PartitionColumn::BundledDenseU8 { bins, window } => match backend {
             #[cfg(target_arch = "x86_64")]
-            if use_avx2 {
-                return eval_bundled_dense_u8_block_avx2(
-                    indices,
-                    bins,
-                    lut,
-                    window.total_bundle_bins,
-                );
+            ResolvedPartitionBackend::Avx512 => {
+                eval_bundled_dense_u8_block_avx512(indices, bins, lut, window.total_bundle_bins)
             }
-            let _ = use_avx2;
-            eval_dense_u8_lut_block_scalar(indices, bins, lut, window.total_bundle_bins)
-        }
+            #[cfg(target_arch = "x86_64")]
+            ResolvedPartitionBackend::Avx2 => {
+                eval_bundled_dense_u8_block_avx2(indices, bins, lut, window.total_bundle_bins)
+            }
+            ResolvedPartitionBackend::Scalar => {
+                eval_dense_u8_lut_block_scalar(indices, bins, lut, window.total_bundle_bins)
+            }
+        },
         PartitionColumn::BundledSparseU8 {
             num_rows,
             row_indices,
@@ -1315,16 +1396,21 @@ fn eval_block_dispatch(
                 },
             )
         }
-        PartitionColumn::BundledDenseU16 { bins, window } => {
+        PartitionColumn::BundledDenseU16 { bins, window } => match backend {
             #[cfg(target_arch = "x86_64")]
-            if use_avx2 {
-                return eval_bundled_dense_u16_block_avx2(indices, bins, window, decision);
+            ResolvedPartitionBackend::Avx512 => {
+                eval_bundled_dense_u16_block_avx512(indices, bins, window, decision)
             }
-            let _ = use_avx2;
-            eval_dense_u16_block_scalar(indices, bins, window.total_bundle_bins, |eb| {
-                decision.eval_bin(window.decode_bin(eb))
-            })
-        }
+            #[cfg(target_arch = "x86_64")]
+            ResolvedPartitionBackend::Avx2 => {
+                eval_bundled_dense_u16_block_avx2(indices, bins, window, decision)
+            }
+            ResolvedPartitionBackend::Scalar => {
+                eval_dense_u16_block_scalar(indices, bins, window.total_bundle_bins, |eb| {
+                    decision.eval_bin(window.decode_bin(eb))
+                })
+            }
+        },
         PartitionColumn::BundledSparseU16 {
             num_rows,
             row_indices,
@@ -1353,21 +1439,28 @@ fn eval_block_dispatch(
     }
 }
 
+/// Pass-2 bitmap-driven compression scatter (`left_bits`: `bit == 1` => LEFT) into `dst`.
 #[inline]
-fn compress_block_dispatch(
+pub(crate) fn compress_block_dispatch(
     indices: &[u32],
     words: &[u64; 8],
     block_left: usize,
     dst: &mut ScatterCursor<'_>,
-    use_avx2: bool,
+    backend: ResolvedPartitionBackend,
 ) {
-    #[cfg(target_arch = "x86_64")]
-    if use_avx2 {
-        compress_block_from_bitmap_avx2(indices, words, block_left, dst);
-        return;
+    match backend {
+        #[cfg(target_arch = "x86_64")]
+        ResolvedPartitionBackend::Avx512 => {
+            compress_block_from_bitmap_avx512(indices, words, block_left, dst);
+        }
+        #[cfg(target_arch = "x86_64")]
+        ResolvedPartitionBackend::Avx2 => {
+            compress_block_from_bitmap_avx2(indices, words, block_left, dst);
+        }
+        ResolvedPartitionBackend::Scalar => {
+            compress_block_from_bitmap_scalar(indices, words, block_left, dst);
+        }
     }
-    let _ = use_avx2;
-    compress_block_from_bitmap_scalar(indices, words, block_left, dst);
 }
 
 #[inline]

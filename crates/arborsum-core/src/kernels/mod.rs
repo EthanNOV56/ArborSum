@@ -64,10 +64,11 @@ fn map_binary_f64_error(
 }
 
 /// Compute a fixed-order inner product for TreeSHAP weights and coefficients.
-/// LinearSpan retries an overflowing reduction on finite inputs with exact arithmetic.
+/// LinearSpan retries an overflowing reduction on finite inputs with exact arithmetic
+/// and preserves IEEE-754 gradual underflow on subnormal/tiny products (`1e-50..1e-200`).
 #[inline]
 pub fn dot(x: &[f64], y: &[f64]) -> Result<f64> {
-    linearspan_blas::dot(x, y).map_err(|error| {
+    linearspan_blas::dot_gradual(x, y).map_err(|error| {
         map_binary_f64_error(
             "kernels::dot",
             "a",
@@ -78,6 +79,38 @@ pub fn dot(x: &[f64], y: &[f64]) -> Result<f64> {
             error,
         )
     })
+}
+
+/// Fast runtime-dispatched finiteness check over a block of `f32` values (`true` iff every
+/// element is finite: `!is_nan() && !is_infinite()`).
+#[inline]
+pub(crate) fn block_all_finite_f32(values: &[f32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_avx512_available() {
+            return simd_avx512::block_all_finite_f32_avx512(values);
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return simd_x86::block_all_finite_f32_avx2(values);
+        }
+    }
+    values.iter().all(|&v| v.is_finite())
+}
+
+/// Fast runtime-dispatched finiteness check over a block of `f64` values (`true` iff every
+/// element is finite: `!is_nan() && !is_infinite()`).
+#[inline]
+pub(crate) fn block_all_finite_f64(values: &[f64]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_avx512_available() {
+            return simd_avx512::block_all_finite_f64_avx512(values);
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return simd_x86::block_all_finite_f64_avx2(values);
+        }
+    }
+    values.iter().all(|&v| v.is_finite())
 }
 
 /// Compute a widening `f32 -> f64` inner product with 4-way ordered accumulators.
@@ -520,5 +553,34 @@ mod vector_tests {
                 value,
             }) if value.is_nan()
         ));
+    }
+
+    #[test]
+    fn dot_gradual_underflow_and_overflow_cancellation_len_600() {
+        let n = 600usize;
+        // 1e-50 scale: normal product sum = 600 * 1e-100.
+        let v50 = vec![1e-50_f64; n];
+        let d50 = dot(&v50, &v50).expect("1e-50 dot must succeed");
+        assert!(d50.is_finite() && d50 > 0.0);
+        assert!((d50 - 600e-100).abs() <= 1e-112);
+
+        // 1e-160 scale: each product 1e-320 is subnormal, sum 6e-318 is subnormal (must not error!).
+        let v160 = vec![1e-160_f64; n];
+        let d160 = dot(&v160, &v160).expect("1e-160 subnormal dot must succeed under dot_gradual");
+        assert!(d160.is_finite() && d160 > 0.0);
+
+        // 1e-200 scale: products underflow to +0.0 cleanly under IEEE-754 gradual underflow.
+        let v200 = vec![1e-200_f64; n];
+        let d200 = dot(&v200, &v200).expect("1e-200 gradual-underflow dot must return +0.0");
+        assert_eq!(d200.to_bits(), 0.0_f64.to_bits());
+
+        // Large-length overflow cancellation replay still recovers exact finite sum.
+        let mut a = vec![1.0_f64; n];
+        let mut b = vec![1.0_f64; n];
+        a[0] = f64::MAX;
+        b[0] = 2.0;
+        a[1] = f64::MAX;
+        b[1] = -2.0;
+        assert_eq!(dot(&a, &b).unwrap(), (n - 2) as f64);
     }
 }

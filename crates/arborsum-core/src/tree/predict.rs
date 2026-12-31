@@ -48,7 +48,7 @@ use crate::error::{ArborError, Result};
 use crate::kernels::is_avx512_available;
 use crate::kernels::math::exp_shifted_f64_into_resolved;
 use crate::kernels::{MathBackend, sigmoid_f64};
-use crate::parallel::ThreadPool;
+use crate::parallel::{CacheLineAligned, ThreadPool};
 use crate::tree::ir::{
     EnsembleTrees, FlatTree, LGB_ZERO_AS_MISSING_THRESHOLD, MAX_OBLIVIOUS_DEPTH, NODE_FLAG_IS_LEAF,
     ObliviousSplit, ObliviousTree, PostTransform, TreeEnsemble, TreeNode,
@@ -607,54 +607,54 @@ impl CompiledPredictPlan {
     }
 }
 
-/// Process-cached copy of the host's physical-core, SMT, and L1d cache hierarchy for
-/// zero-allocation inference gating (`0` heap allocations on hot paths, `AGENTS.md` §1.5).
+/// First-principles SMT-adaptive L1d sub-tile height (`R in {64, 32, 16, 0}`) for AVX-512
+/// `FlatTree` Top-3 pure-`cm_buf` transpose (`eval_16_leaves_top3_cm`), reusing Phase 2A's
+/// zero-allocation cached [`crate::parallel::CpuTopology::get`].
+///
+/// For `d <= 6` (`!has_deep_trees`), levels `0..=5` read exclusively from 64B-aligned `cm_buf`
+/// (cutting active L1d working set in half from `8*R*P + 8*R` to `4*R*P + 8*R + 1280`), keeping
+/// `R = 64` or `32` active under 2-way SMT and eliminating `n_cols % 16 == 0` 16-way L1d bank
+/// conflicts. For `d > 6` (`has_deep_trees`), accounts for both `cm_buf` and `src_slice` (`8*R*P`)
+/// plus hybrid tail scratch (`+2176 B`).
 #[cfg(target_arch = "x86_64")]
-#[derive(Clone, Copy)]
-struct PredictCacheTopology {
-    physical_cores: usize,
-    smt_threads_per_core: usize,
-    l1d_bytes_per_core: usize,
-}
-
-#[cfg(target_arch = "x86_64")]
-impl PredictCacheTopology {
-    #[inline]
-    fn get() -> Self {
-        static CACHED: OnceLock<PredictCacheTopology> = OnceLock::new();
-        *CACHED.get_or_init(|| {
-            let topo = crate::parallel::CpuTopology::detect();
-            Self {
-                physical_cores: topo.physical_cores(),
-                smt_threads_per_core: topo.smt_threads_per_core(),
-                l1d_bytes_per_core: topo.l1d_bytes_per_core(),
-            }
-        })
+#[inline]
+pub(super) fn flat_top3_transpose_sub_tile_rows(
+    active_threads: usize,
+    logical_cols: usize,
+    has_deep_trees: bool,
+) -> usize {
+    if !(1..=COL_MAJOR_TILE_MAX_COLS).contains(&logical_cols) {
+        return 0;
     }
-
-    #[inline]
-    const fn effective_l1d_per_thread(self, active_threads: usize) -> usize {
-        let phys = if self.physical_cores == 0 {
-            1
+    let topo = crate::parallel::CpuTopology::get();
+    let eff_l1d = topo.effective_l1d_per_thread(active_threads.max(1));
+    let budget = (eff_l1d.saturating_mul(3)) / 4;
+    for candidate in [64usize, 32, 16] {
+        if candidate > FLAT_TOP3_TRANSPOSE_ROWS {
+            continue;
+        }
+        let ws = if has_deep_trees {
+            8usize
+                .saturating_mul(candidate)
+                .saturating_mul(logical_cols)
+                .saturating_add(candidate.saturating_mul(8))
+                .saturating_add(2_176)
         } else {
-            self.physical_cores
+            4usize
+                .saturating_mul(candidate)
+                .saturating_mul(logical_cols)
+                .saturating_add(candidate.saturating_mul(8))
+                .saturating_add(1_280)
         };
-        if active_threads <= phys {
-            self.l1d_bytes_per_core
-        } else {
-            let ways = active_threads.div_ceil(phys);
-            let smt = if ways > self.smt_threads_per_core {
-                self.smt_threads_per_core
-            } else {
-                ways
-            };
-            self.l1d_bytes_per_core / if smt == 0 { 1 } else { smt }
+        if ws <= budget {
+            return candidate;
         }
     }
+    0
 }
 
-/// First-principles L1d/SMT gate for `FlatTree` Top-3 (`64×P`) stack transpose: enables transpose
-/// only when `active_threads` does not oversubscribe physical cores (no 2-way SMT L1d thrash) and
+/// First-principles L1d/SMT gate for AVX2 `FlatTree` Top-3 (`64×P`) stack transpose: enables
+/// transpose only when `active_threads` does not oversubscribe physical cores and
 /// `cm_slice + src_slice + acc_buf` fits comfortably within 75% of per-thread L1d capacity.
 #[cfg(target_arch = "x86_64")]
 #[inline]
@@ -662,11 +662,12 @@ pub(super) fn flat_top3_transpose_l1d_allowed(active_threads: usize, n_cols: usi
     if !(1..=COL_MAJOR_TILE_MAX_COLS).contains(&n_cols) {
         return false;
     }
-    let topo = PredictCacheTopology::get();
-    if active_threads > topo.physical_cores {
+    let topo = crate::parallel::CpuTopology::get();
+    let phys = topo.physical_cores().max(1);
+    if active_threads > phys {
         return false;
     }
-    let eff_l1d = topo.effective_l1d_per_thread(active_threads);
+    let eff_l1d = topo.effective_l1d_per_thread(active_threads.max(1));
     let working_set = 2usize
         .saturating_mul(FLAT_TOP3_TRANSPOSE_ROWS)
         .saturating_mul(n_cols)
@@ -676,9 +677,8 @@ pub(super) fn flat_top3_transpose_l1d_allowed(active_threads: usize, n_cols: usi
 }
 
 /// First-principles L1d/SMT gate for non-fused `ObliviousTree` (`64×P`) stack transpose:
-/// enables transpose only when `active_threads` does not oversubscribe physical cores (avoiding
-/// 2-way SMT L1d eviction and store-port contention) and `cm_slice + src_slice + acc_buf` fits
-/// comfortably within 75% of per-thread L1d capacity.
+/// enables transpose only when `active_threads` does not oversubscribe physical cores and
+/// `cm_slice + src_slice + acc_buf` fits comfortably within 75% of per-thread L1d capacity.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn oblivious_rm_transpose_l1d_allowed(
@@ -689,11 +689,12 @@ fn oblivious_rm_transpose_l1d_allowed(
     if !(1..=COL_MAJOR_TILE_MAX_COLS).contains(&n_cols) {
         return false;
     }
-    let topo = PredictCacheTopology::get();
-    if active_threads > topo.physical_cores {
+    let topo = crate::parallel::CpuTopology::get();
+    let phys = topo.physical_cores().max(1);
+    if active_threads > phys {
         return false;
     }
-    let eff_l1d = topo.effective_l1d_per_thread(active_threads);
+    let eff_l1d = topo.effective_l1d_per_thread(active_threads.max(1));
     let working_set = 2usize
         .saturating_mul(OBLIVIOUS_RM_TRANSPOSE_ROWS)
         .saturating_mul(n_cols)
@@ -704,6 +705,88 @@ fn oblivious_rm_transpose_l1d_allowed(
                 .saturating_mul(core::mem::size_of::<f64>()),
         );
     working_set <= (eff_l1d.saturating_mul(3)) / 4
+}
+
+/// Returns a physical-core worker cap (`phys` when `nt > phys && phys >= 2`, else `usize::MAX`)
+/// for wide-feature (`16 * n_cols * elem_bytes > eff_l1d / 2`) inference to avoid 2-way SMT L1d
+/// gather contention while preserving `would_parallelize_predict` consistency on 1C/2T hosts.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn wide_feature_predict_worker_cap(
+    pool: Option<&ThreadPool>,
+    n_cols: usize,
+    elem_bytes: usize,
+) -> usize {
+    let Some(p) = pool else {
+        return usize::MAX;
+    };
+    let nt = p.num_threads();
+    let topo = crate::parallel::CpuTopology::get();
+    let phys = topo.physical_cores().max(1);
+    if nt > phys && phys >= 2 {
+        let eff_l1d = topo.effective_l1d_per_thread(nt);
+        let gather_16_bytes = 16usize.saturating_mul(n_cols).saturating_mul(elem_bytes);
+        if gather_16_bytes > eff_l1d / 2 {
+            return phys;
+        }
+    }
+    usize::MAX
+}
+
+/// Returns `(worker_cap, step_cap)` for vector-leaf `ObliviousTree` fused `RM -> CM` inference:
+/// caps workers to `physical_cores` (`>= 2`) when ensemble `leaf_values` exceed per-SMT-thread
+/// L1d, and picks the largest `step_cap in {64, 32, 16}` (`<= fused_cap`) whose `cm_buf + acc_buf`
+/// fits within `eff_l1d(eff_threads) / 2`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn oblivious_fused_vector_smt_budget(
+    pool: Option<&ThreadPool>,
+    trees: &[ObliviousTree],
+    n_rows: usize,
+    min_grain: usize,
+    n_cols: usize,
+    num_outputs: usize,
+    fused_cap: usize,
+) -> (usize, usize) {
+    let topo = crate::parallel::CpuTopology::get();
+    let phys = topo.physical_cores().max(1);
+    let raw_active = effective_active_threads(pool, n_rows, min_grain);
+    let leaf_bytes: usize = trees
+        .iter()
+        .map(|t| {
+            t.leaf_values()
+                .len()
+                .saturating_mul(core::mem::size_of::<f64>())
+        })
+        .sum();
+    let worker_cap =
+        if raw_active > phys && phys >= 2 && leaf_bytes > topo.effective_l1d_per_thread(raw_active)
+        {
+            phys
+        } else {
+            usize::MAX
+        };
+    let eff_threads = raw_active.min(worker_cap);
+    let eff_l1d = topo.effective_l1d_per_thread(eff_threads);
+    let half_l1d = eff_l1d / 2;
+    let mut step_cap = 16usize.min(fused_cap);
+    for cand in [64usize, 32, 16] {
+        if cand > fused_cap || cand > OBLIVIOUS_RM_TRANSPOSE_ROWS {
+            continue;
+        }
+        let ws = cand
+            .saturating_mul(n_cols)
+            .saturating_mul(core::mem::size_of::<f32>())
+            .saturating_add(
+                cand.saturating_mul(num_outputs)
+                    .saturating_mul(core::mem::size_of::<f64>()),
+            );
+        if ws <= half_l1d {
+            step_cap = cand;
+            break;
+        }
+    }
+    (worker_cap, step_cap.max(16).min(fused_cap))
 }
 
 /// Pre-initializes `TreeEnsemble::compiled_plan` during batch construction
@@ -717,7 +800,7 @@ pub(super) fn maybe_prebuild_flat_plan_cell(
     fast_numerical: bool,
 ) -> OnceLock<Option<Arc<CompiledPredictPlan>>> {
     #[cfg(target_arch = "x86_64")]
-    let _ = PredictCacheTopology::get();
+    let _ = crate::parallel::CpuTopology::get();
     #[cfg(target_arch = "x86_64")]
     if fast_numerical && !trees.is_empty() && std::arch::is_x86_feature_detected!("avx2") {
         let mut compact_nodes = 0usize;
@@ -745,7 +828,7 @@ pub(super) fn maybe_prebuild_oblivious_plan_cell(
     fast_numerical: bool,
 ) -> OnceLock<Option<Arc<CompiledPredictPlan>>> {
     #[cfg(target_arch = "x86_64")]
-    let _ = PredictCacheTopology::get();
+    let _ = crate::parallel::CpuTopology::get();
     #[cfg(target_arch = "x86_64")]
     if fast_numerical && !trees.is_empty() && std::arch::is_x86_feature_detected!("avx2") {
         return OnceLock::from(CompiledPredictPlan::try_build_oblivious(trees));
@@ -1045,6 +1128,16 @@ trait PredictFloat: FloatElement {
     }
 
     #[inline(always)]
+    fn as_f32_slice_mut(_slice: &mut [Self]) -> Option<&mut [f32]> {
+        None
+    }
+
+    #[inline(always)]
+    fn as_f32_col_major<'a>(_view: ColMajorView<'a, Self>) -> Option<ColMajorView<'a, f32>> {
+        None
+    }
+
+    #[inline(always)]
     fn as_f64_slice(_slice: &[Self]) -> Option<&[f64]> {
         None
     }
@@ -1054,6 +1147,16 @@ impl PredictFloat for f32 {
     #[inline(always)]
     fn as_f32_slice(slice: &[Self]) -> Option<&[f32]> {
         Some(slice)
+    }
+
+    #[inline(always)]
+    fn as_f32_slice_mut(slice: &mut [Self]) -> Option<&mut [f32]> {
+        Some(slice)
+    }
+
+    #[inline(always)]
+    fn as_f32_col_major<'a>(view: ColMajorView<'a, Self>) -> Option<ColMajorView<'a, f32>> {
+        Some(view)
     }
 }
 
@@ -2571,6 +2674,26 @@ impl ObliviousTransposeScratch {
     }
 }
 
+/// Compact worker-hoisted L1d scratch (`12 KiB`) for common narrow/moderate-`K` fused
+/// vector-leaf [`ObliviousTree`] workloads (`step_cap * n_cols <= 2048`, `step_cap * K <= 512`),
+/// avoiding unnecessary `32 KiB` per-worker stack zeroing on `S3`/`S5` (`P <= 32, K <= 8`).
+#[cfg(target_arch = "x86_64")]
+struct ObliviousFusedVectorCompactScratch {
+    cm_buf: [f32; 2048],
+    acc_buf: [f64; 512],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl ObliviousFusedVectorCompactScratch {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            cm_buf: [0.0; 2048],
+            acc_buf: [0.0; 512],
+        }
+    }
+}
+
 /// Worker-hoisted L1d scratch for narrow `RowMajor<f32>` fused vector-leaf [`ObliviousTree`]
 /// evaluation (`32 KiB` native), initialized once per worker thread.
 #[cfg(target_arch = "x86_64")]
@@ -3888,12 +4011,13 @@ struct RowSliceCursor<'a, T> {
 /// = 64 rows, eliminating both false sharing on `out` and P-core / E-core barrier tail skew). Each
 /// worker initializes `state` via `init()` once and reuses it across every chunk it claims.
 #[allow(clippy::too_many_arguments)]
-fn parallel_for_each_row_slice_with<T: Send, S, Init, F>(
+fn parallel_for_each_row_slice_capped_with<T: Send, S, Init, F>(
     pool: Option<&ThreadPool>,
     n_rows: usize,
     stride: usize,
     min_grain: usize,
     max_chunk_rows: usize,
+    max_workers: usize,
     out: &mut [T],
     init: Init,
     f: F,
@@ -3906,12 +4030,13 @@ fn parallel_for_each_row_slice_with<T: Send, S, Init, F>(
         return;
     }
     let max_parts = n_rows.div_ceil(min_grain.max(1));
-    let Some(pool) = pool.filter(|p| p.num_threads() > 1 && max_parts > 1) else {
+    let Some(pool) = pool.filter(|p| p.num_threads() > 1 && max_parts > 1 && max_workers > 1)
+    else {
         let mut state = init();
         f(&mut state, 0, out);
         return;
     };
-    let active_threads = pool.num_threads().min(max_parts);
+    let active_threads = pool.num_threads().min(max_parts).min(max_workers);
     let max_step = max_chunk_rows.max(INFER_ROW_TILE);
     let min_step = PARALLEL_DYNAMIC_MIN_CHUNK
         .min(max_step)
@@ -3952,6 +4077,34 @@ fn parallel_for_each_row_slice_with<T: Send, S, Init, F>(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn parallel_for_each_row_slice_with<T: Send, S, Init, F>(
+    pool: Option<&ThreadPool>,
+    n_rows: usize,
+    stride: usize,
+    min_grain: usize,
+    max_chunk_rows: usize,
+    out: &mut [T],
+    init: Init,
+    f: F,
+) where
+    Init: Fn() -> S + Sync,
+    F: Fn(&mut S, usize, &mut [T]) + Sync,
+{
+    parallel_for_each_row_slice_capped_with(
+        pool,
+        n_rows,
+        stride,
+        min_grain,
+        max_chunk_rows,
+        usize::MAX,
+        out,
+        init,
+        f,
+    );
+}
+
 /// Returns the exact number of active worker threads that [`parallel_for_each_row_slice_with`]
 /// will launch for `(pool, n_rows, min_grain)`.
 #[cfg(target_arch = "x86_64")]
@@ -3965,6 +4118,35 @@ fn effective_active_threads(pool: Option<&ThreadPool>, n_rows: usize, min_grain:
         Some(p) if p.num_threads() > 1 && max_parts > 1 => p.num_threads().min(max_parts),
         _ => 1,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn parallel_for_each_row_out_capped_with<S, Init, F>(
+    pool: Option<&ThreadPool>,
+    n_rows: usize,
+    stride: usize,
+    min_grain: usize,
+    max_chunk_rows: usize,
+    max_workers: usize,
+    out: &mut [f64],
+    init: Init,
+    f: F,
+) where
+    Init: Fn() -> S + Sync,
+    F: Fn(&mut S, usize, &mut [f64]) + Sync,
+{
+    parallel_for_each_row_slice_capped_with(
+        pool,
+        n_rows,
+        stride,
+        min_grain,
+        max_chunk_rows,
+        max_workers,
+        out,
+        init,
+        f,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -18735,7 +18917,8 @@ fn eval_tile_oblivious_rm_transposed_fused_vector_f32(
     num_outputs: usize,
     sub_cap: usize,
     simd_mode: PredictSimdMode,
-    scratch: &mut ObliviousFusedVectorScratch,
+    cm_buf: &mut [f32],
+    acc_buf: &mut [f64],
 ) {
     let tile_rows = tile_out.len() / num_outputs;
     let use_avx512 = simd_mode.has_avx512();
@@ -18751,7 +18934,7 @@ fn eval_tile_oblivious_rm_transposed_fused_vector_f32(
         let sub_len = (tile_rows - sub_off).min(step_cap);
         let src_start = (row_start + sub_off) * n_cols;
         let src_slice = &data[src_start..src_start + sub_len * n_cols];
-        let acc_slice = &mut scratch.acc_buf[..sub_len * num_outputs];
+        let acc_slice = &mut acc_buf[..sub_len * num_outputs];
         for row in acc_slice.chunks_exact_mut(num_outputs) {
             row.copy_from_slice(base_scores);
         }
@@ -18766,14 +18949,19 @@ fn eval_tile_oblivious_rm_transposed_fused_vector_f32(
                 eval_oblivious_tree_tile_portable(tree, &tail_src, 0, acc_slice, num_outputs, 0);
             }
         } else {
-            let cm_slice = &mut scratch.cm_buf[..sub_len * n_cols];
-            let src_mat = linearspan_core::MatRef::from_row_major_slice(src_slice, sub_len, n_cols)
-                .expect("validated oblivious RM sub-tile shape");
-            let dst_mat =
-                linearspan_core::MatMut::from_col_major_slice_mut(cm_slice, sub_len, n_cols)
-                    .expect("validated oblivious CM stack buffer shape");
-            linearspan_blas::transpose_tile_row_to_col(src_mat, dst_mat)
-                .expect("validated oblivious RM->CM stack tile transpose");
+            let cm_slice = &mut cm_buf[..sub_len * n_cols];
+            if use_avx512 {
+                predict_avx512::transpose_rm_to_cm_f32_avx512(src_slice, sub_len, n_cols, cm_slice);
+            } else {
+                let src_mat =
+                    linearspan_core::MatRef::from_row_major_slice(src_slice, sub_len, n_cols)
+                        .expect("validated oblivious RM sub-tile shape");
+                let dst_mat =
+                    linearspan_core::MatMut::from_col_major_slice_mut(cm_slice, sub_len, n_cols)
+                        .expect("validated oblivious CM stack buffer shape");
+                linearspan_blas::transpose_tile_row_to_col(src_mat, dst_mat)
+                    .expect("validated oblivious RM->CM stack tile transpose");
+            }
             let cm_src = ColMajorContigSource {
                 data: cm_slice,
                 n_rows: sub_len,
@@ -18817,7 +19005,7 @@ fn eval_tile_oblivious_rm_transposed_fused_vector_f32(
         let sub_out = &mut tile_out[sub_off * num_outputs..(sub_off + sub_len) * num_outputs];
         if use_avx512 {
             predict_avx512::finalize_fused_vector_subtile_avx512(
-                &mut scratch.acc_buf,
+                acc_buf,
                 sub_out,
                 sub_len,
                 num_outputs,
@@ -18827,7 +19015,7 @@ fn eval_tile_oblivious_rm_transposed_fused_vector_f32(
             );
         } else {
             finalize_fused_vector_subtile_avx2(
-                &mut scratch.acc_buf,
+                acc_buf,
                 sub_out,
                 sub_len,
                 num_outputs,
@@ -18893,14 +19081,21 @@ fn eval_tile_oblivious_rm_transposed_planned_f32(
                 }
             } else {
                 let cm_slice = &mut scratch.cm_buf[..sub_len * n_cols];
-                let src_mat =
-                    linearspan_core::MatRef::from_row_major_slice(src_slice, sub_len, n_cols)
-                        .expect("validated oblivious RM sub-tile shape");
-                let dst_mat =
-                    linearspan_core::MatMut::from_col_major_slice_mut(cm_slice, sub_len, n_cols)
-                        .expect("validated oblivious CM stack buffer shape");
-                linearspan_blas::transpose_tile_row_to_col(src_mat, dst_mat)
-                    .expect("validated oblivious RM->CM stack tile transpose");
+                if use_avx512 {
+                    predict_avx512::transpose_rm_to_cm_f32_avx512(
+                        src_slice, sub_len, n_cols, cm_slice,
+                    );
+                } else {
+                    let src_mat =
+                        linearspan_core::MatRef::from_row_major_slice(src_slice, sub_len, n_cols)
+                            .expect("validated oblivious RM sub-tile shape");
+                    let dst_mat = linearspan_core::MatMut::from_col_major_slice_mut(
+                        cm_slice, sub_len, n_cols,
+                    )
+                    .expect("validated oblivious CM stack buffer shape");
+                    linearspan_blas::transpose_tile_row_to_col(src_mat, dst_mat)
+                        .expect("validated oblivious RM->CM stack tile transpose");
+                }
                 let cm_src = ColMajorContigSource {
                     data: cm_slice,
                     n_rows: sub_len,
@@ -18948,14 +19143,21 @@ fn eval_tile_oblivious_rm_transposed_planned_f32(
                 }
             } else {
                 let cm_slice = &mut scratch.cm_buf[..sub_len * n_cols];
-                let src_mat =
-                    linearspan_core::MatRef::from_row_major_slice(src_slice, sub_len, n_cols)
-                        .expect("validated oblivious RM sub-tile shape");
-                let dst_mat =
-                    linearspan_core::MatMut::from_col_major_slice_mut(cm_slice, sub_len, n_cols)
-                        .expect("validated oblivious CM stack buffer shape");
-                linearspan_blas::transpose_tile_row_to_col(src_mat, dst_mat)
-                    .expect("validated oblivious RM->CM stack tile transpose");
+                if use_avx512 {
+                    predict_avx512::transpose_rm_to_cm_f32_avx512(
+                        src_slice, sub_len, n_cols, cm_slice,
+                    );
+                } else {
+                    let src_mat =
+                        linearspan_core::MatRef::from_row_major_slice(src_slice, sub_len, n_cols)
+                            .expect("validated oblivious RM sub-tile shape");
+                    let dst_mat = linearspan_core::MatMut::from_col_major_slice_mut(
+                        cm_slice, sub_len, n_cols,
+                    )
+                    .expect("validated oblivious CM stack buffer shape");
+                    linearspan_blas::transpose_tile_row_to_col(src_mat, dst_mat)
+                        .expect("validated oblivious RM->CM stack tile transpose");
+                }
                 let cm_src = ColMajorContigSource {
                     data: cm_slice,
                     n_rows: sub_len,
@@ -19085,14 +19287,21 @@ fn eval_tile_oblivious_rm_transposed_uncached_f32(
                 }
             } else {
                 let cm_slice = &mut scratch.cm_buf[..sub_len * n_cols];
-                let src_mat =
-                    linearspan_core::MatRef::from_row_major_slice(src_slice, sub_len, n_cols)
-                        .expect("validated oblivious RM sub-tile shape");
-                let dst_mat =
-                    linearspan_core::MatMut::from_col_major_slice_mut(cm_slice, sub_len, n_cols)
-                        .expect("validated oblivious CM stack buffer shape");
-                linearspan_blas::transpose_tile_row_to_col(src_mat, dst_mat)
-                    .expect("validated oblivious RM->CM stack tile transpose");
+                if use_avx512 {
+                    predict_avx512::transpose_rm_to_cm_f32_avx512(
+                        src_slice, sub_len, n_cols, cm_slice,
+                    );
+                } else {
+                    let src_mat =
+                        linearspan_core::MatRef::from_row_major_slice(src_slice, sub_len, n_cols)
+                            .expect("validated oblivious RM sub-tile shape");
+                    let dst_mat = linearspan_core::MatMut::from_col_major_slice_mut(
+                        cm_slice, sub_len, n_cols,
+                    )
+                    .expect("validated oblivious CM stack buffer shape");
+                    linearspan_blas::transpose_tile_row_to_col(src_mat, dst_mat)
+                        .expect("validated oblivious RM->CM stack tile transpose");
+                }
                 let cm_src = ColMajorContigSource {
                     data: cm_slice,
                     n_rows: sub_len,
@@ -19145,14 +19354,21 @@ fn eval_tile_oblivious_rm_transposed_uncached_f32(
                 }
             } else {
                 let cm_slice = &mut scratch.cm_buf[..sub_len * n_cols];
-                let src_mat =
-                    linearspan_core::MatRef::from_row_major_slice(src_slice, sub_len, n_cols)
-                        .expect("validated oblivious RM sub-tile shape");
-                let dst_mat =
-                    linearspan_core::MatMut::from_col_major_slice_mut(cm_slice, sub_len, n_cols)
-                        .expect("validated oblivious CM stack buffer shape");
-                linearspan_blas::transpose_tile_row_to_col(src_mat, dst_mat)
-                    .expect("validated oblivious RM->CM stack tile transpose");
+                if use_avx512 {
+                    predict_avx512::transpose_rm_to_cm_f32_avx512(
+                        src_slice, sub_len, n_cols, cm_slice,
+                    );
+                } else {
+                    let src_mat =
+                        linearspan_core::MatRef::from_row_major_slice(src_slice, sub_len, n_cols)
+                            .expect("validated oblivious RM sub-tile shape");
+                    let dst_mat = linearspan_core::MatMut::from_col_major_slice_mut(
+                        cm_slice, sub_len, n_cols,
+                    )
+                    .expect("validated oblivious CM stack buffer shape");
+                    linearspan_blas::transpose_tile_row_to_col(src_mat, dst_mat)
+                        .expect("validated oblivious RM->CM stack tile transpose");
+                }
                 let cm_src = ColMajorContigSource {
                     data: cm_slice,
                     n_rows: sub_len,
@@ -20028,7 +20244,9 @@ fn eval_flat_scalar_planned_top3_into(
             out,
             || {
                 (
-                    [0.0f32; FLAT_TOP3_TRANSPOSE_ROWS * COL_MAJOR_TILE_MAX_COLS],
+                    CacheLineAligned::new(
+                        [0.0f32; FLAT_TOP3_TRANSPOSE_ROWS * COL_MAJOR_TILE_MAX_COLS],
+                    ),
                     PlannedFlatHybridScratch::new(),
                 )
             },
@@ -20047,9 +20265,11 @@ fn eval_flat_scalar_planned_top3_into(
                             raw_margin,
                             data,
                             n_cols,
+                            n_cols,
                             chunk_start + tile_off,
                             tile_out,
                             active_threads,
+                            true,
                             Some(cm_buf),
                             Some(hs.as_ref_mut()),
                         );
@@ -20066,7 +20286,7 @@ fn eval_flat_scalar_planned_top3_into(
                             chunk_start + tile_off,
                             tile_out,
                             active_threads,
-                            Some(cm_buf),
+                            Some(&mut cm_buf.value),
                             Some(hs.as_ref_mut()),
                         );
                     }
@@ -20082,7 +20302,7 @@ fn eval_flat_scalar_planned_top3_into(
             min_grain,
             max_chunk_rows,
             out,
-            || [0.0f32; FLAT_TOP3_TRANSPOSE_ROWS * COL_MAJOR_TILE_MAX_COLS],
+            || CacheLineAligned::new([0.0f32; FLAT_TOP3_TRANSPOSE_ROWS * COL_MAJOR_TILE_MAX_COLS]),
             |cm_buf, chunk_start, chunk| {
                 let mut tile_off = 0usize;
                 while tile_off < chunk.len() {
@@ -20098,9 +20318,11 @@ fn eval_flat_scalar_planned_top3_into(
                             raw_margin,
                             data,
                             n_cols,
+                            n_cols,
                             chunk_start + tile_off,
                             tile_out,
                             active_threads,
+                            true,
                             Some(cm_buf),
                             None,
                         );
@@ -20117,7 +20339,7 @@ fn eval_flat_scalar_planned_top3_into(
                             chunk_start + tile_off,
                             tile_out,
                             active_threads,
-                            Some(cm_buf),
+                            Some(&mut cm_buf.value),
                             None,
                         );
                     }
@@ -20222,47 +20444,91 @@ fn eval_oblivious_rm_transposed_fused_vector_batched_into(
     n_cols: usize,
     n_rows: usize,
     num_outputs: usize,
-    fused_cap: usize,
+    step_cap: usize,
     min_grain: usize,
     max_chunk_rows: usize,
+    max_workers: usize,
     simd_mode: PredictSimdMode,
     out: &mut [f64],
     pool: Option<&ThreadPool>,
 ) {
-    parallel_for_each_row_out_with(
-        pool,
-        n_rows,
-        num_outputs,
-        min_grain,
-        max_chunk_rows,
-        out,
-        ObliviousFusedVectorScratch::new,
-        |scratch, chunk_start, chunk| {
-            let chunk_rows = chunk.len() / num_outputs;
-            let mut tile_off = 0usize;
-            while tile_off < chunk_rows {
-                let tile_len = (chunk_rows - tile_off).min(max_chunk_rows);
-                let tile_out =
-                    &mut chunk[tile_off * num_outputs..(tile_off + tile_len) * num_outputs];
-                eval_tile_oblivious_rm_transposed_fused_vector_f32(
-                    trees,
-                    plan_trees,
-                    base_scores,
-                    post_transform,
-                    raw_margin,
-                    data,
-                    n_cols,
-                    chunk_start + tile_off,
-                    tile_out,
-                    num_outputs,
-                    fused_cap,
-                    simd_mode,
-                    scratch,
-                );
-                tile_off += tile_len;
-            }
-        },
-    );
+    let use_compact =
+        step_cap.saturating_mul(n_cols) <= 2048 && step_cap.saturating_mul(num_outputs) <= 512;
+    if use_compact {
+        parallel_for_each_row_out_capped_with(
+            pool,
+            n_rows,
+            num_outputs,
+            min_grain,
+            max_chunk_rows,
+            max_workers,
+            out,
+            ObliviousFusedVectorCompactScratch::new,
+            |scratch, chunk_start, chunk| {
+                let chunk_rows = chunk.len() / num_outputs;
+                let mut tile_off = 0usize;
+                while tile_off < chunk_rows {
+                    let tile_len = (chunk_rows - tile_off).min(max_chunk_rows);
+                    let tile_out =
+                        &mut chunk[tile_off * num_outputs..(tile_off + tile_len) * num_outputs];
+                    eval_tile_oblivious_rm_transposed_fused_vector_f32(
+                        trees,
+                        plan_trees,
+                        base_scores,
+                        post_transform,
+                        raw_margin,
+                        data,
+                        n_cols,
+                        chunk_start + tile_off,
+                        tile_out,
+                        num_outputs,
+                        step_cap,
+                        simd_mode,
+                        &mut scratch.cm_buf,
+                        &mut scratch.acc_buf,
+                    );
+                    tile_off += tile_len;
+                }
+            },
+        );
+    } else {
+        parallel_for_each_row_out_capped_with(
+            pool,
+            n_rows,
+            num_outputs,
+            min_grain,
+            max_chunk_rows,
+            max_workers,
+            out,
+            ObliviousFusedVectorScratch::new,
+            |scratch, chunk_start, chunk| {
+                let chunk_rows = chunk.len() / num_outputs;
+                let mut tile_off = 0usize;
+                while tile_off < chunk_rows {
+                    let tile_len = (chunk_rows - tile_off).min(max_chunk_rows);
+                    let tile_out =
+                        &mut chunk[tile_off * num_outputs..(tile_off + tile_len) * num_outputs];
+                    eval_tile_oblivious_rm_transposed_fused_vector_f32(
+                        trees,
+                        plan_trees,
+                        base_scores,
+                        post_transform,
+                        raw_margin,
+                        data,
+                        n_cols,
+                        chunk_start + tile_off,
+                        tile_out,
+                        num_outputs,
+                        step_cap,
+                        simd_mode,
+                        &mut scratch.cm_buf,
+                        &mut scratch.acc_buf,
+                    );
+                    tile_off += tile_len;
+                }
+            },
+        );
+    }
 }
 
 /// Evaluates an [`ObliviousTree`] slice containing at least one categorical or `ZERO_AS_MISSING`
@@ -23397,10 +23663,23 @@ impl TreeEnsemble {
             {
                 let use_avx512 =
                     simd_mode.has_avx512() && n_cols <= predict_avx512::AVX512_MAX_GATHER_COLS;
-                let active_threads = effective_active_threads(pool, n_rows, min_grain);
+                let wide_cap =
+                    wide_feature_predict_worker_cap(pool, n_cols, core::mem::size_of::<f32>());
+                let active_threads =
+                    effective_active_threads(pool, n_rows, min_grain).min(wide_cap);
                 if !is_vector && num_outputs == 1 {
                     let base_score = base_scores[0];
-                    if n_rows >= 32 && flat_top3_transpose_l1d_allowed(active_threads, n_cols) {
+                    let allow_top3 = if use_avx512 {
+                        let cap = flat_top3_transpose_sub_tile_rows(
+                            active_threads,
+                            n_cols,
+                            has_deep_trees,
+                        );
+                        cap > 0 && n_rows >= 32.min(cap)
+                    } else {
+                        n_rows >= 32 && flat_top3_transpose_l1d_allowed(active_threads, n_cols)
+                    };
+                    if allow_top3 {
                         eval_flat_scalar_planned_top3_into(
                             trees,
                             plan,
@@ -23420,12 +23699,13 @@ impl TreeEnsemble {
                             pool,
                         );
                     } else if has_deep_trees {
-                        parallel_for_each_row_out_with(
+                        parallel_for_each_row_out_capped_with(
                             pool,
                             n_rows,
                             1,
                             min_grain,
                             max_chunk_rows,
+                            wide_cap,
                             out,
                             PlannedFlatHybridScratch::new,
                             |hs, chunk_start, chunk| {
@@ -23443,9 +23723,11 @@ impl TreeEnsemble {
                                             raw_margin,
                                             data,
                                             n_cols,
+                                            n_cols,
                                             chunk_start + tile_off,
                                             tile_out,
                                             active_threads,
+                                            false,
                                             None,
                                             Some(hs.as_ref_mut()),
                                         );
@@ -23471,12 +23753,13 @@ impl TreeEnsemble {
                             },
                         );
                     } else {
-                        parallel_for_each_row_out_with(
+                        parallel_for_each_row_out_capped_with(
                             pool,
                             n_rows,
                             1,
                             min_grain,
                             max_chunk_rows,
+                            wide_cap,
                             out,
                             || (),
                             |_, chunk_start, chunk| {
@@ -23494,9 +23777,11 @@ impl TreeEnsemble {
                                             raw_margin,
                                             data,
                                             n_cols,
+                                            n_cols,
                                             chunk_start + tile_off,
                                             tile_out,
                                             active_threads,
+                                            false,
                                             None,
                                             None,
                                         );
@@ -23968,13 +24253,25 @@ impl TreeEnsemble {
         let cat_tile = row_tile.max(256);
         #[cfg(miri)]
         let cat_tile = row_tile;
+        #[cfg(target_arch = "x86_64")]
+        let cat_wide_cap = {
+            let elem_bytes = if matrix.row_major_f32().is_some() {
+                core::mem::size_of::<f32>()
+            } else {
+                core::mem::size_of::<f64>()
+            };
+            wide_feature_predict_worker_cap(pool, self.n_features(), elem_bytes)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let cat_wide_cap = usize::MAX;
         let earliest_err_row = AtomicUsize::new(usize::MAX);
-        parallel_for_each_row_out_with(
+        parallel_for_each_row_out_capped_with(
             pool,
             n_rows,
             num_outputs,
             min_grain,
             cat_tile,
+            cat_wide_cap,
             out,
             ArrayTreeScratch::new,
             |scratch, chunk_start, chunk| {
@@ -24095,6 +24392,15 @@ impl TreeEnsemble {
                         && (n_rows > fused_cap
                             || (!raw_margin && post_transform == PostTransform::Softmax));
                     if use_fused_vector {
+                        let (worker_cap, step_cap) = oblivious_fused_vector_smt_budget(
+                            pool,
+                            trees,
+                            n_rows,
+                            min_grain,
+                            n_cols,
+                            num_outputs,
+                            fused_cap,
+                        );
                         eval_oblivious_rm_transposed_fused_vector_batched_into(
                             trees,
                             plan_trees,
@@ -24105,9 +24411,10 @@ impl TreeEnsemble {
                             n_cols,
                             n_rows,
                             num_outputs,
-                            fused_cap,
+                            step_cap,
                             min_grain,
                             max_chunk_rows,
+                            worker_cap,
                             simd_mode,
                             out,
                             pool,
@@ -24304,6 +24611,15 @@ impl TreeEnsemble {
         out: &mut [T],
         context: &'static str,
     ) -> Result<()> {
+        #[cfg(target_arch = "x86_64")]
+        if let (Some(f32_view), Some(f32_out)) =
+            (T::as_f32_col_major(view), T::as_f32_slice_mut(out))
+            && is_avx512_available()
+        {
+            return predict_avx512::transpose_cm_to_rm_strided_f32_avx512(
+                f32_view, start, count, stride, f32_out,
+            );
+        }
         let src = view
             .matrix()
             .subrows(start, count)
@@ -24361,6 +24677,55 @@ impl TreeEnsemble {
         };
         #[cfg(target_arch = "x86_64")]
         let active_threads = effective_active_threads(pool, n_rows, min_grain);
+        #[cfg(target_arch = "x86_64")]
+        if !general
+            && !is_vector
+            && num_outputs == 1
+            && !has_deep_trees
+            && simd_mode.has_avx512()
+            && let Some(f32_view) = T::as_f32_col_major(view)
+            && let Some(plan) = compiled_plan
+        {
+            let sub_tile_cap = flat_top3_transpose_sub_tile_rows(active_threads, n_cols, false);
+            if sub_tile_cap > 0 && n_rows >= 32.min(sub_tile_cap) {
+                let top3_tile_error = OnceLock::new();
+                let max_chunk = tile_rows_cap.saturating_mul(4).max(tile_rows_cap);
+                parallel_for_each_row_out_with(
+                    pool,
+                    n_rows,
+                    1,
+                    min_grain,
+                    max_chunk,
+                    out,
+                    || {
+                        CacheLineAligned::new(
+                            [0.0f32; FLAT_TOP3_TRANSPOSE_ROWS * COL_MAJOR_TILE_MAX_COLS],
+                        )
+                    },
+                    |cm_buf, chunk_start, chunk| {
+                        if let Err(error) = predict_avx512::eval_flat_col_major_top3_avx512(
+                            trees,
+                            plan,
+                            tree_offset,
+                            base_scores[0],
+                            post_transform,
+                            raw_margin,
+                            f32_view,
+                            chunk_start,
+                            sub_tile_cap,
+                            chunk,
+                            cm_buf,
+                        ) {
+                            top3_tile_error.get_or_init(|| error);
+                        }
+                    },
+                );
+                if let Some(err) = top3_tile_error.into_inner() {
+                    return Err(err);
+                }
+                return Ok(());
+            }
+        }
         #[cfg(not(target_arch = "x86_64"))]
         let _ = tree_offset;
         let earliest_err_row = AtomicUsize::new(usize::MAX);
@@ -24373,7 +24738,12 @@ impl TreeEnsemble {
             min_grain,
             max_chunk,
             out,
-            || ([T::ZERO; BUF_LEN], ArrayTreeScratch::new()),
+            || {
+                (
+                    CacheLineAligned::new([T::ZERO; BUF_LEN]),
+                    ArrayTreeScratch::new(),
+                )
+            },
             |(tile_rm, scratch), chunk_start, chunk| {
                 let chunk_rows = chunk.len() / num_outputs;
                 for tile_off in (0..chunk_rows).step_by(tile_rows_cap) {
@@ -24382,7 +24752,7 @@ impl TreeEnsemble {
                         break;
                     }
                     let tile_len = (chunk_rows - tile_off).min(tile_rows_cap);
-                    let tile_slice = &mut tile_rm[..tile_len * row_stride];
+                    let tile_slice = &mut tile_rm.value[..tile_len * row_stride];
                     if !trees.is_empty()
                         && let Err(error) = Self::copy_col_major_rows_native(
                             view,
@@ -24421,10 +24791,12 @@ impl TreeEnsemble {
                                     post_transform,
                                     raw_margin,
                                     f32_data,
+                                    n_cols,
                                     f32_stride,
                                     0,
                                     tile_out,
                                     active_threads,
+                                    false,
                                     None,
                                     Some(scratch.as_hybrid_scalar_ref()),
                                 );
@@ -25870,13 +26242,25 @@ impl TreeEnsemble {
         let cat_tile = row_tile.max(256);
         #[cfg(miri)]
         let cat_tile = row_tile;
+        #[cfg(target_arch = "x86_64")]
+        let cat_wide_cap = {
+            let elem_bytes = if matrix.row_major_f32().is_some() {
+                core::mem::size_of::<f32>()
+            } else {
+                core::mem::size_of::<f64>()
+            };
+            wide_feature_predict_worker_cap(pool, self.n_features(), elem_bytes)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let cat_wide_cap = usize::MAX;
         let earliest_err_row = AtomicUsize::new(usize::MAX);
-        parallel_for_each_row_out_with(
+        parallel_for_each_row_out_capped_with(
             pool,
             n_rows,
             num_outputs,
             min_grain,
             cat_tile,
+            cat_wide_cap,
             out,
             ArrayTreeScratch::new,
             |scratch, chunk_start, chunk| {
@@ -25972,7 +26356,12 @@ impl TreeEnsemble {
             min_grain,
             max_chunk,
             out,
-            || ([T::ZERO; BUF_LEN], ArrayTreeScratch::new()),
+            || {
+                (
+                    CacheLineAligned::new([T::ZERO; BUF_LEN]),
+                    ArrayTreeScratch::new(),
+                )
+            },
             |(tile_rm, scratch), chunk_start, chunk| {
                 let chunk_rows = chunk.len() / num_outputs;
                 for tile_off in (0..chunk_rows).step_by(tile_rows_cap) {
@@ -25981,7 +26370,7 @@ impl TreeEnsemble {
                         break;
                     }
                     let tile_len = (chunk_rows - tile_off).min(tile_rows_cap);
-                    let tile_slice = &mut tile_rm[..tile_len * row_stride];
+                    let tile_slice = &mut tile_rm.value[..tile_len * row_stride];
                     if n_logical_trees > 0
                         && let Err(error) = Self::copy_col_major_rows_native(
                             view,

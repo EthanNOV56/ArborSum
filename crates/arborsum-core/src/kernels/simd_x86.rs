@@ -8,6 +8,7 @@
 
 #![deny(unsafe_code)]
 
+use core::arch::x86_64::_mm256_and_si256;
 use core::arch::x86_64::{
     __m128d, __m128i, __m256d, __m256i, _CMP_GE_OQ, _CMP_GT_OQ, _CMP_LE_OQ, _CMP_LT_OQ, _mm_add_pd,
     _mm_and_si128, _mm_castsi128_ps, _mm_cmpeq_epi8, _mm_cvtps_pd, _mm_load_pd, _mm_loadl_epi64,
@@ -17,10 +18,11 @@ use core::arch::x86_64::{
     _mm256_andnot_pd, _mm256_castpd128_pd256, _mm256_castsi256_pd, _mm256_castsi256_si128,
     _mm256_cmp_pd, _mm256_cmpeq_epi32, _mm256_cmpgt_epi32, _mm256_cvtepi32_epi64, _mm256_div_pd,
     _mm256_extracti128_si256, _mm256_insertf128_pd, _mm256_loadu_pd, _mm256_loadu_si256,
-    _mm256_max_pd, _mm256_movemask_epi8, _mm256_movemask_pd, _mm256_mul_pd, _mm256_or_pd,
-    _mm256_or_si256, _mm256_set_epi64x, _mm256_set1_epi32, _mm256_set1_pd, _mm256_setzero_pd,
-    _mm256_setzero_si256, _mm256_storeu_pd, _mm256_storeu_si256, _mm256_sub_epi32, _mm256_sub_pd,
-    _mm256_testz_si256, _mm256_unpackhi_pd, _mm256_unpacklo_pd, _mm256_xor_si256,
+    _mm256_max_epu32, _mm256_max_pd, _mm256_movemask_epi8, _mm256_movemask_pd, _mm256_mul_pd,
+    _mm256_or_pd, _mm256_or_si256, _mm256_set_epi64x, _mm256_set1_epi32, _mm256_set1_epi64x,
+    _mm256_set1_pd, _mm256_setzero_pd, _mm256_setzero_si256, _mm256_storeu_pd, _mm256_storeu_si256,
+    _mm256_sub_epi32, _mm256_sub_pd, _mm256_testz_si256, _mm256_unpackhi_pd, _mm256_unpacklo_pd,
+    _mm256_xor_si256,
 };
 #[cfg(not(miri))]
 use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
@@ -4520,6 +4522,132 @@ pub(crate) fn scan_unconstrained_numerical_split_avx2(
             reg_lambda,
         )
     }
+}
+
+// ============================================================================
+// Risk L2: 2-Op Unsigned Integer Max-Abs Finiteness Scan (`AVX2`, zero sNaN traps)
+// ============================================================================
+
+#[inline]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+fn load_f32_bits_x8(chunk: &[f32; 8]) -> __m256i {
+    let ptr = core::ptr::from_ref(chunk).cast::<__m256i>();
+    // SAFETY: `chunk` is a live shared reference to `[f32; 8]` (32 contiguous initialized bytes
+    // with full 32B provenance); `_mm256_loadu_si256` imposes no 32-byte alignment requirement.
+    unsafe { _mm256_loadu_si256(ptr) }
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+fn load_f64_bits_x4(chunk: &[f64; 4]) -> __m256i {
+    let ptr = core::ptr::from_ref(chunk).cast::<__m256i>();
+    // SAFETY: `chunk` is a live shared reference to `[f64; 4]` (32 contiguous initialized bytes
+    // with full 32B provenance); `_mm256_loadu_si256` imposes no 32-byte alignment requirement.
+    unsafe { _mm256_loadu_si256(ptr) }
+}
+
+#[target_feature(enable = "avx2")]
+fn block_all_finite_f32_avx2_inner(values: &[f32]) -> bool {
+    const ABS_MASK_F32: i32 = 0x7FFF_FFFF;
+    const MAX_FINITE_F32: u32 = 0x7F7F_FFFF;
+
+    let mask = _mm256_set1_epi32(ABS_MASK_F32);
+    let mut m0 = _mm256_setzero_si256();
+    let mut m1 = _mm256_setzero_si256();
+    let mut m2 = _mm256_setzero_si256();
+    let mut m3 = _mm256_setzero_si256();
+
+    let (chunks32, rem32) = values.as_chunks::<32>();
+    for c in chunks32 {
+        let v0 = _mm256_and_si256(load_f32_bits_x8((&c[0..8]).try_into().unwrap()), mask);
+        let v1 = _mm256_and_si256(load_f32_bits_x8((&c[8..16]).try_into().unwrap()), mask);
+        let v2 = _mm256_and_si256(load_f32_bits_x8((&c[16..24]).try_into().unwrap()), mask);
+        let v3 = _mm256_and_si256(load_f32_bits_x8((&c[24..32]).try_into().unwrap()), mask);
+        m0 = _mm256_max_epu32(m0, v0);
+        m1 = _mm256_max_epu32(m1, v1);
+        m2 = _mm256_max_epu32(m2, v2);
+        m3 = _mm256_max_epu32(m3, v3);
+    }
+
+    let (chunks8, tail) = rem32.as_chunks::<8>();
+    for c in chunks8 {
+        let v = _mm256_and_si256(load_f32_bits_x8(c), mask);
+        m0 = _mm256_max_epu32(m0, v);
+    }
+
+    let m = _mm256_max_epu32(_mm256_max_epu32(m0, m1), _mm256_max_epu32(m2, m3));
+    let mut lanes = [0u32; 8];
+    store_u32x8(&mut lanes, m);
+    for lane in lanes {
+        if lane > MAX_FINITE_F32 {
+            return false;
+        }
+    }
+    tail.iter()
+        .all(|&v| (v.to_bits() & 0x7FFF_FFFF) <= MAX_FINITE_F32)
+}
+
+#[target_feature(enable = "avx2")]
+fn block_all_finite_f64_avx2_inner(values: &[f64]) -> bool {
+    // Masks odd 32-bit dwords (upper 32 bits of each little-endian `f64`) to `hi32 & 0x7FFF_FFFF`
+    // and zeroes even 32-bit dwords; all 11 exponent bits lie in `hi32`, so `max_u32 <= 0x7FEF_FFFF`
+    // iff every `f64` is finite (including low-bit-only NaN payloads `0x7FF0_0000_0000_0001`).
+    const MASK_HI_F64: i64 = 0x7FFF_FFFF_0000_0000_u64 as i64;
+    const MAX_FINITE_HI_F64: u32 = 0x7FEF_FFFF;
+
+    let mask = _mm256_set1_epi64x(MASK_HI_F64);
+    let mut m0 = _mm256_setzero_si256();
+    let mut m1 = _mm256_setzero_si256();
+    let mut m2 = _mm256_setzero_si256();
+    let mut m3 = _mm256_setzero_si256();
+
+    let (chunks16, rem16) = values.as_chunks::<16>();
+    for c in chunks16 {
+        let v0 = _mm256_and_si256(load_f64_bits_x4((&c[0..4]).try_into().unwrap()), mask);
+        let v1 = _mm256_and_si256(load_f64_bits_x4((&c[4..8]).try_into().unwrap()), mask);
+        let v2 = _mm256_and_si256(load_f64_bits_x4((&c[8..12]).try_into().unwrap()), mask);
+        let v3 = _mm256_and_si256(load_f64_bits_x4((&c[12..16]).try_into().unwrap()), mask);
+        m0 = _mm256_max_epu32(m0, v0);
+        m1 = _mm256_max_epu32(m1, v1);
+        m2 = _mm256_max_epu32(m2, v2);
+        m3 = _mm256_max_epu32(m3, v3);
+    }
+
+    let (chunks4, tail) = rem16.as_chunks::<4>();
+    for c in chunks4 {
+        let v = _mm256_and_si256(load_f64_bits_x4(c), mask);
+        m0 = _mm256_max_epu32(m0, v);
+    }
+
+    let m = _mm256_max_epu32(_mm256_max_epu32(m0, m1), _mm256_max_epu32(m2, m3));
+    let mut lanes = [0u32; 8];
+    store_u32x8(&mut lanes, m);
+    for lane in lanes {
+        if lane > MAX_FINITE_HI_F64 {
+            return false;
+        }
+    }
+    tail.iter().all(|&v| v.is_finite())
+}
+
+/// Safe runtime-dispatched AVX2 `f32` finiteness scan over a block.
+#[inline]
+#[allow(unsafe_code)]
+pub(crate) fn block_all_finite_f32_avx2(values: &[f32]) -> bool {
+    assert!(std::arch::is_x86_feature_detected!("avx2"));
+    // SAFETY: Runtime `avx2` support was verified by the immediately preceding `assert!`.
+    unsafe { block_all_finite_f32_avx2_inner(values) }
+}
+
+/// Safe runtime-dispatched AVX2 `f64` finiteness scan over a block.
+#[inline]
+#[allow(unsafe_code)]
+pub(crate) fn block_all_finite_f64_avx2(values: &[f64]) -> bool {
+    assert!(std::arch::is_x86_feature_detected!("avx2"));
+    // SAFETY: Runtime `avx2` support was verified by the immediately preceding `assert!`.
+    unsafe { block_all_finite_f64_avx2_inner(values) }
 }
 
 #[cfg(test)]
