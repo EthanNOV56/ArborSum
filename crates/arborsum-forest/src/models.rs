@@ -37,10 +37,6 @@ use crate::membership::{
 };
 use crate::sampling::{SamplingStrategy, TreeGroupProvenance};
 
-/// Minimum `(rows * trees)` work units before convenience allocating predict methods spawn a
-/// configured thread pool rather than running inline on the calling thread.
-const CONVENIENCE_PARALLEL_PREDICT_WORK: usize = 8_192;
-
 /// Minimum matrix cells per worker thread before a one-shot standalone CART fit spawns
 /// additional OS worker threads (`16_384` cells = `64–128 KiB` per worker amortizes OS thread
 /// creation/teardown, quantization, and intra-tree barriers across `1..N` cores).
@@ -50,27 +46,23 @@ const MIN_CART_ONE_SHOT_CELLS_PER_THREAD: usize = 16_384;
 /// (no upfront quantization phase; matches `MIN_HIST_CART_WORK_PER_THREAD`).
 const MIN_CART_QUANTIZED_ONE_SHOT_CELLS_PER_THREAD: usize = 32_768;
 
-/// Constructs a work-proportionally sized one-shot [`ThreadPool`] for standalone single-tree
-/// CART convenience entrypoints (`fit_block*`, `fit_quantized*`), avoiding OS thread-spawn/join
-/// overhead when the input matrix cannot amortize all requested threads (`0`-ULP `1T == NT`).
+/// Acquires a work-proportionally sized warm [`ThreadPool`] for standalone single-tree
+/// CART convenience entrypoints (`fit_block*`, `fit_quantized*`), respecting nested-worker
+/// collapse and avoiding OS thread-spawn/join overhead (`0`-ULP `1T == NT`).
 fn cart_one_shot_pool(
     parallelism: &ParallelismConfig,
     n_rows: usize,
     n_cols: usize,
     cells_per_thread: usize,
 ) -> Result<ThreadPool> {
-    let requested = arborsum_core::CpuTopology::detect().resolve_num_threads(parallelism)?;
+    let requested = ThreadPool::resolve_effective_threads(parallelism)?;
     let work_cap = n_rows
         .saturating_mul(n_cols)
         .checked_div(cells_per_thread)
         .unwrap_or(1)
         .min(n_cols.max(1))
         .max(1);
-    let capped = ParallelismConfig {
-        num_threads: Some(requested.min(work_cap).max(1)),
-        mode: parallelism.mode,
-    };
-    ThreadPool::from_config(&capped)
+    ThreadPool::cached(requested.min(work_cap).max(1))
 }
 
 /// Maximum class count using stack scratch during single-row `predict_class_row_*` before falling
@@ -138,16 +130,17 @@ impl FittedRegressorCore {
     }
 
     fn predict_block(&self, view: RowBlockView<'_>) -> Result<Vec<f64>> {
-        let work = view
-            .n_rows()
-            .saturating_mul(self.ensemble.num_trees().max(1));
-        if work < CONVENIENCE_PARALLEL_PREDICT_WORK {
+        if self.parallelism.num_threads == Some(1)
+            || !self
+                .ensemble
+                .would_parallelize_predict(view.n_rows(), 0..self.ensemble.num_trees())
+        {
             let mut out = vec![0.0_f64; view.n_rows()];
             self.ensemble
                 .predict_block_seq_into(view, false, &mut out)?;
             Ok(out)
         } else {
-            let pool = ThreadPool::from_config(&self.parallelism)?;
+            let pool = ThreadPool::from_config_cached(&self.parallelism)?;
             self.ensemble.predict_block(view, false, &pool)
         }
     }
@@ -158,7 +151,11 @@ impl FittedRegressorCore {
         context: &'static str,
     ) -> Result<SparseKernelWeights> {
         let work = view.n_rows().saturating_mul(self.ensemble.num_trees());
-        if self.leaf_membership.is_none() || work < PARALLEL_KERNEL_MIN_WORK {
+        if self.leaf_membership.is_none()
+            || view.n_rows() <= 1
+            || self.parallelism.num_threads == Some(1)
+            || work < PARALLEL_KERNEL_MIN_WORK
+        {
             eval_kernel_weights_block(
                 &self.ensemble,
                 1,
@@ -168,7 +165,7 @@ impl FittedRegressorCore {
                 context,
             )
         } else {
-            let pool = ThreadPool::from_config(&self.parallelism)?;
+            let pool = ThreadPool::from_config_cached(&self.parallelism)?;
             eval_kernel_weights_block(
                 &self.ensemble,
                 1,
@@ -382,11 +379,17 @@ impl FittedClassifierCore {
                     reason: "output buffer length overflows usize".to_string(),
                 })?;
         let mut out = vec![0.0_f64; len];
-        let work = view.n_rows().saturating_mul(self.n_trees.max(1));
-        if work < CONVENIENCE_PARALLEL_PREDICT_WORK {
+        let would_par = if self.num_classes == 2 {
+            self.ensemble
+                .would_parallelize_predict(view.n_rows(), 0..self.ensemble.num_trees())
+        } else {
+            self.ensemble
+                .would_parallelize_shared_topology(view.n_rows(), self.n_trees)
+        };
+        if self.parallelism.num_threads == Some(1) || !would_par {
             self.predict_proba_block_seq_into(view, &mut out)?;
         } else {
-            let pool = ThreadPool::from_config(&self.parallelism)?;
+            let pool = ThreadPool::from_config_cached(&self.parallelism)?;
             self.predict_proba_block_into(view, &mut out, &pool)?;
         }
         Ok(out)
@@ -433,7 +436,11 @@ impl FittedClassifierCore {
         context: &'static str,
     ) -> Result<SparseKernelWeights> {
         let work = view.n_rows().saturating_mul(self.n_trees);
-        if self.leaf_membership.is_none() || work < PARALLEL_KERNEL_MIN_WORK {
+        if self.leaf_membership.is_none()
+            || view.n_rows() <= 1
+            || self.parallelism.num_threads == Some(1)
+            || work < PARALLEL_KERNEL_MIN_WORK
+        {
             eval_kernel_weights_block(
                 &self.ensemble,
                 self.trees_stride(),
@@ -443,7 +450,7 @@ impl FittedClassifierCore {
                 context,
             )
         } else {
-            let pool = ThreadPool::from_config(&self.parallelism)?;
+            let pool = ThreadPool::from_config_cached(&self.parallelism)?;
             eval_kernel_weights_block(
                 &self.ensemble,
                 self.trees_stride(),
@@ -1456,10 +1463,10 @@ macro_rules! impl_supervised_trainer_entrypoints {
             @inner $trainer,
             $fitted,
             |cfg: &ParallelismConfig, _n_rows: usize, _n_cols: usize| {
-                ThreadPool::from_config(cfg)
+                ThreadPool::from_config_cached(cfg)
             },
             |cfg: &ParallelismConfig, _n_rows: usize, _n_cols: usize| {
-                ThreadPool::from_config(cfg)
+                ThreadPool::from_config_cached(cfg)
             }
         );
     };

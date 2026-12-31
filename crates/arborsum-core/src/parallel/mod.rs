@@ -17,5 +17,8 @@ mod pool;
 mod topology;
 
 pub use padded::{CacheLineAligned, CachePadded};
-pub use pool::{DEFAULT_SPIN_ITERS, MAX_POOL_THREADS, ThreadPool};
+pub use pool::{
+    DEFAULT_SPIN_ITERS, MAX_POOL_THREADS, ParallelBackend, ThreadPool, in_outer_rayon_worker,
+    is_in_parallel_worker,
+};
 pub use topology::CpuTopology;

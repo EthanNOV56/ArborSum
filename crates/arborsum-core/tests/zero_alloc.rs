@@ -5,6 +5,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::alloc::System;
 
 use arborsum_core::arena::{AlignedVec, ArenaSpec, TrainingScratchArena};
+use arborsum_core::config::ParallelismConfig;
 use arborsum_core::dataset::{
     BundledColumn, ColMajorView, CsrView, FeatureColumn, FeatureColumnMeta,
     INACTIVE_BUNDLE_BIN_SLOT, RowBlockView, RowMajorView,
@@ -28,7 +29,7 @@ use arborsum_core::kernels::{
     sigmoid_pair_f64_into, subtract_vector_histograms, subtract_vector_histograms_in_place,
     sum_vector_grads_contiguous, sum_vector_grads_indexed,
 };
-use arborsum_core::parallel::ThreadPool;
+use arborsum_core::parallel::{CpuTopology, ThreadPool};
 use arborsum_core::tree::{
     FlatTree, ObliviousSplit, ObliviousTree, PostTransform, TreeEnsemble, TreeNode,
 };
@@ -248,6 +249,7 @@ fn hundred_iterations_of_pool_and_arena_allocate_zero_bytes() {
     assert_kernels_vector_hist_zero_alloc();
     assert_kernels_shap_simd_zero_alloc();
     assert_tree_ensemble_avx512_predict_zero_alloc();
+    assert_cached_pool_and_topology_zero_alloc();
 }
 
 fn build_demo_tree(n_features: usize, f0: u32, f1: u32, f2: u32, offset: f64) -> FlatTree {
@@ -1287,4 +1289,62 @@ fn assert_tree_ensemble_avx512_predict_zero_alloc() {
 
     assert!(out_batch.iter().all(|v| v.is_finite()));
     assert!(out_vl.iter().all(|v| v.is_finite()));
+}
+
+fn assert_cached_pool_and_topology_zero_alloc() {
+    use arborsum_core::arena::PerThreadScratch;
+
+    let cfg = ParallelismConfig::default();
+
+    // Warm up OnceLock topology/env caches, cached pools, and worker TLS once outside the gate.
+    let _ = CpuTopology::get().resolve_num_threads(&cfg).unwrap();
+    let warm_4 = ThreadPool::cached(4).unwrap();
+    warm_4.broadcast(|_, _| {});
+    drop(warm_4);
+
+    let warm_cfg = ThreadPool::from_config_cached(&cfg).unwrap();
+    warm_cfg.broadcast(|_, _| {});
+    let cfg_threads = warm_cfg.num_threads();
+    drop(warm_cfg);
+
+    let mut scratch = PerThreadScratch::<u64>::try_new_default(4.max(cfg_threads)).unwrap();
+    let hits = AtomicUsize::new(0);
+
+    run_zero_alloc_gate("cached_pool_and_topology_lookup_and_dispatch", || {
+        for _ in 0..100usize {
+            let n = CpuTopology::get().resolve_num_threads(&cfg).unwrap();
+            assert_eq!(n, cfg_threads);
+            let n_eff = ThreadPool::resolve_effective_threads(&cfg).unwrap();
+            assert_eq!(n_eff, cfg_threads);
+
+            let p4 = ThreadPool::cached(4).unwrap();
+            let p4_clone = p4.clone();
+            p4_clone.for_each_range(64, 8, |r| {
+                hits.fetch_add(r.len(), Ordering::Relaxed);
+            });
+            p4.for_each_dynamic(64, 8, |_tid, r| {
+                hits.fetch_add(r.len(), Ordering::Relaxed);
+            });
+            p4.broadcast(|_tid, _| {
+                hits.fetch_add(1, Ordering::Relaxed);
+            });
+            scratch
+                .for_each_thread(&p4, |_tid, slot| {
+                    *slot = slot.wrapping_add(1);
+                })
+                .unwrap();
+            drop(p4_clone);
+            drop(p4);
+
+            let pc = ThreadPool::from_config_cached(&cfg).unwrap();
+            pc.for_each_range(64, 8, |r| {
+                hits.fetch_add(r.len(), Ordering::Relaxed);
+            });
+            drop(pc);
+        }
+    });
+
+    assert_eq!(hits.load(Ordering::Relaxed), 100 * (64 + 64 + 4 + 64));
+    assert_eq!(scratch.iter().take(4).sum::<u64>(), 400);
+    ThreadPool::clear_cache();
 }

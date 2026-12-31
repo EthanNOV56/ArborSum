@@ -63,9 +63,6 @@ use crate::sampling::{
     validate_paired_group_size,
 };
 
-/// Minimum `(rows * trees)` work before convenience `predict_block` spawns a `ThreadPool`.
-const CONVENIENCE_PARALLEL_PREDICT_WORK: usize = 8_192;
-
 /// Soft cap on eager per-tree categorical bitset capacity (`4 MiB`).
 const MAX_EAGER_CAT_WORDS: usize = 524_288;
 
@@ -553,7 +550,7 @@ impl HistogramCustomForestBuilder {
         HistogramCustomFitError<R::Error, L::Error>,
     > {
         self.validate()?;
-        let pool = ThreadPool::from_config(&self.parallelism)?;
+        let pool = ThreadPool::from_config_cached(&self.parallelism)?;
         self.fit_block_with_pool(
             view,
             rule,
@@ -632,7 +629,7 @@ impl HistogramCustomForestBuilder {
         HistogramCustomFitError<R::Error, L::Error>,
     > {
         self.validate()?;
-        let pool = ThreadPool::from_config(&self.parallelism)?;
+        let pool = ThreadPool::from_config_cached(&self.parallelism)?;
         self.fit_quantized_with_pool(
             dataset,
             mappers,
@@ -3940,16 +3937,17 @@ impl FittedHistogramCustomForest {
 
     /// Predicts all rows of `view`, allocating the output vector.
     pub fn predict_block(&self, view: RowBlockView<'_>) -> Result<Vec<f64>> {
-        let work = view
-            .n_rows()
-            .saturating_mul(self.ensemble.num_trees().max(1));
-        if work < CONVENIENCE_PARALLEL_PREDICT_WORK {
+        if self.builder.parallelism.num_threads == Some(1)
+            || !self
+                .ensemble
+                .would_parallelize_predict(view.n_rows(), 0..self.ensemble.num_trees())
+        {
             let mut out = vec![0.0_f64; view.n_rows()];
             self.ensemble
                 .predict_block_seq_into(view, false, &mut out)?;
             Ok(out)
         } else {
-            let pool = ThreadPool::from_config(&self.builder.parallelism)?;
+            let pool = ThreadPool::from_config_cached(&self.builder.parallelism)?;
             self.ensemble.predict_block(view, false, &pool)
         }
     }
@@ -4056,7 +4054,11 @@ impl FittedHistogramCustomForest {
     /// Evaluates sparse CSR kernel weights for all query rows in `view`.
     pub fn kernel_weights_block(&self, view: RowBlockView<'_>) -> Result<SparseKernelWeights> {
         let work = view.n_rows().saturating_mul(self.ensemble.num_trees());
-        if self.leaf_membership.is_none() || work < PARALLEL_KERNEL_MIN_WORK {
+        if self.leaf_membership.is_none()
+            || view.n_rows() <= 1
+            || self.builder.parallelism.num_threads == Some(1)
+            || work < PARALLEL_KERNEL_MIN_WORK
+        {
             eval_kernel_weights_block(
                 &self.ensemble,
                 1,
@@ -4066,7 +4068,7 @@ impl FittedHistogramCustomForest {
                 "FittedHistogramCustomForest::kernel_weights_block",
             )
         } else {
-            let pool = ThreadPool::from_config(&self.builder.parallelism)?;
+            let pool = ThreadPool::from_config_cached(&self.builder.parallelism)?;
             eval_kernel_weights_block(
                 &self.ensemble,
                 1,

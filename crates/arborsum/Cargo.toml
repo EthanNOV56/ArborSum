@@ -10,11 +10,22 @@ readme = "README.md"
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = []
+rayon = [
+    "dep:rayon",
+    "arborsum-core/rayon",
+    "arborsum-gbdt/rayon",
+    "arborsum-forest/rayon",
+    "arborsum-shap/rayon",
+]
+
 [dependencies]
 arborsum-core = { workspace = true }
 arborsum-gbdt = { workspace = true }
 arborsum-forest = { workspace = true }
 arborsum-shap = { workspace = true }
+rayon = { workspace = true, optional = true }
 
 [lints]
 workspace = true

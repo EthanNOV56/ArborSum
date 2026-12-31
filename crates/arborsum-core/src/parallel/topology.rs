@@ -57,9 +57,33 @@ const MIN_L2_BYTES: usize = 131_072;
 )]
 const MAX_L2_BYTES: usize = 16_777_216;
 
-/// Process-wide cached host topology so repeated `CpuTopology::detect()` calls perform zero
-/// syscalls or architectural queries on hot paths.
+/// Process-wide cached host topology so repeated `CpuTopology::get()` / `detect()` calls perform
+/// zero syscalls or architectural queries on hot paths.
 static DETECTED: OnceLock<CpuTopology> = OnceLock::new();
+
+/// Process-wide cached `RAYON_NUM_THREADS` environment override so repeated
+/// `CpuTopology::resolve_num_threads` calls perform zero OS env lookups or heap allocations.
+static CACHED_RAYON_THREADS_ENV: OnceLock<core::result::Result<Option<usize>, ()>> =
+    OnceLock::new();
+
+fn cached_rayon_num_threads_env() -> Result<Option<usize>> {
+    match *CACHED_RAYON_THREADS_ENV.get_or_init(|| {
+        let Some(raw) = std::env::var_os("RAYON_NUM_THREADS") else {
+            return Ok(None);
+        };
+        let limit = raw
+            .to_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .ok_or(())?;
+        Ok(if limit == 0 { None } else { Some(limit) })
+    }) {
+        Ok(opt) => Ok(opt),
+        Err(()) => Err(ArborError::InvalidConfig {
+            field: "RAYON_NUM_THREADS",
+            reason: "expected a non-negative integer thread count".to_owned(),
+        }),
+    }
+}
 
 /// Pure in-memory CPU descriptor used by [`CpuTopology::from_descriptors`] and unit tests.
 #[cfg_attr(not(all(target_os = "linux", not(miri))), allow(dead_code))]
@@ -110,9 +134,10 @@ pub struct CpuTopology {
 }
 
 impl CpuTopology {
-    /// Detects the active CPU, SMT, and cache-hierarchy topology on the current host.
+    /// Returns a zero-allocation `&'static` reference to the process-wide cached host CPU, SMT,
+    /// and cache-hierarchy topology.
     ///
-    /// Uses a 3-tier portable strategy cached process-wide via [`OnceLock`]:
+    /// Uses a 3-tier portable strategy initialized once via [`OnceLock`]:
     /// 1. Linux sysfs (`/sys/devices/system/cpu/{online,cpu*/topology,cpu*/cache}` +
     ///    `/proc/self/status` `Cpus_allowed_list`) when running on Linux outside Miri.
     /// 2. Architectural `x86_64` `CPUID` leaves (`0x1F`/`0x0B`/`0x8000_001E` for SMT,
@@ -120,8 +145,15 @@ impl CpuTopology {
     ///    as a Linux container fallback when sysfs topology/cache files are absent.
     /// 3. Portable fallback (`smt = 1`, `physical_cores = available_parallelism`, `32 KiB` L1d,
     ///    `512 KiB` L2) on other architectures or under Miri isolation.
+    #[inline]
+    pub fn get() -> &'static Self {
+        DETECTED.get_or_init(Self::detect_uncached)
+    }
+
+    /// Detects the active CPU, SMT, and cache-hierarchy topology on the current host, returning
+    /// an owned clone of [`Self::get`].
     pub fn detect() -> Self {
-        DETECTED.get_or_init(Self::detect_uncached).clone()
+        Self::get().clone()
     }
 
     fn detect_uncached() -> Self {
@@ -514,21 +546,10 @@ impl CpuTopology {
             Some(n) => Ok(n),
             None => {
                 let default = self.default_num_threads();
-                let Some(raw) = std::env::var_os("RAYON_NUM_THREADS") else {
-                    return Ok(default);
-                };
-                let limit = raw
-                    .to_str()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .ok_or_else(|| ArborError::InvalidConfig {
-                        field: "RAYON_NUM_THREADS",
-                        reason: "expected a non-negative integer thread count".to_owned(),
-                    })?;
-                Ok(if limit == 0 {
-                    default
-                } else {
-                    default.min(limit)
-                })
+                match cached_rayon_num_threads_env()? {
+                    Some(limit) => Ok(default.min(limit)),
+                    None => Ok(default),
+                }
             }
         }
     }

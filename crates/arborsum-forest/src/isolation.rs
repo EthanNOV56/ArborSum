@@ -28,10 +28,6 @@ use crate::config::IsolationForestConfig;
 /// Euler-Mascheroni constant $\gamma = \lim_{n \to \infty}(H_n - \ln n)$ rounded to exact `f64`.
 const EULER_MASCHERONI: f64 = 0.577_215_664_901_532_9;
 
-/// Minimum `(rows * trees)` work units before convenience allocating methods spin up a
-/// multi-threaded pool.
-const CONVENIENCE_PARALLEL_PREDICT_WORK: usize = 8_192;
-
 /// Compile-time exact harmonic number lookup table $H(k) = \sum_{j=1}^k \frac{1}{j}$ for
 /// $0 \le k \le 64$ computed via Kahan compensated summation in `f64`.
 const fn build_harmonic_lut() -> [f64; 65] {
@@ -730,7 +726,7 @@ impl IsolationForest {
     /// # Errors
     /// Returns [`ArborError`] if `view` is empty, contains `±inf`, or pool initialization fails.
     pub fn fit_block(&self, view: RowBlockView<'_>) -> Result<FittedIsolationForest> {
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
+        let pool = ThreadPool::from_config_cached(&self.config.parallelism)?;
         self.fit_block_with_pool(view, &pool)
     }
 
@@ -1102,11 +1098,14 @@ impl FittedIsolationForest {
             });
         }
         let mut out = vec![0.0_f64; view.n_rows()];
-        let work = view.n_rows().saturating_mul(self.num_trees().max(1));
-        if work < CONVENIENCE_PARALLEL_PREDICT_WORK {
+        if self.config.parallelism.num_threads == Some(1)
+            || !self
+                .ensemble
+                .would_parallelize_predict(view.n_rows(), 0..self.num_trees())
+        {
             self.anomaly_score_block_seq_into(view, &mut out)?;
         } else {
-            let pool = ThreadPool::from_config(&self.config.parallelism)?;
+            let pool = ThreadPool::from_config_cached(&self.config.parallelism)?;
             self.anomaly_score_block_into(view, &mut out, &pool)?;
         }
         Ok(out)

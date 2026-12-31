@@ -22,6 +22,63 @@ const PARALLEL_VALIDATE_CELLS: usize = 16_384;
 #[cfg(miri)]
 const PARALLEL_VALIDATE_CELLS: usize = 64;
 
+/// Minimum CSR row grain for parallel `±inf` validation.
+#[cfg(not(miri))]
+const CSR_VALIDATE_MIN_GRAIN: usize = 256;
+#[cfg(miri)]
+const CSR_VALIDATE_MIN_GRAIN: usize = 16;
+
+/// Computes the dense row-block `min_grain` used by [`validate_row_major_no_inf`] and
+/// [`validate_col_major_no_inf`].
+#[inline]
+const fn dense_validate_min_grain(n_cols: usize) -> usize {
+    let cols = if n_cols == 0 { 1 } else { n_cols };
+    let raw = PARALLEL_VALIDATE_CELLS / cols;
+    #[cfg(not(miri))]
+    let (lo, hi) = (64usize, 4096usize);
+    #[cfg(miri)]
+    let (lo, hi) = (8usize, 32usize);
+    if raw < lo {
+        lo
+    } else if raw > hi {
+        hi
+    } else {
+        raw
+    }
+}
+
+/// Returns `true` iff [`validate_row_block_no_inf`] would dispatch validation across multiple
+/// worker threads when given a multi-thread [`ThreadPool`].
+#[inline]
+#[must_use]
+pub fn would_parallelize_validate_no_inf(view: RowBlockView<'_>) -> bool {
+    match view {
+        RowBlockView::RowMajorF32(_)
+        | RowBlockView::RowMajorF64(_)
+        | RowBlockView::ColMajorF32(_)
+        | RowBlockView::ColMajorF64(_) => {
+            let n_rows = view.n_rows();
+            let n_cols = view.n_cols();
+            n_rows.saturating_mul(n_cols) >= PARALLEL_VALIDATE_CELLS
+                && n_rows > dense_validate_min_grain(n_cols)
+        }
+        RowBlockView::CsrF32(v) => {
+            #[cfg(not(miri))]
+            let eligible = v.values().len() >= PARALLEL_VALIDATE_CELLS || v.n_rows() >= 4096;
+            #[cfg(miri)]
+            let eligible = v.values().len() >= 64 || v.n_rows() >= 32;
+            eligible && v.n_rows() > CSR_VALIDATE_MIN_GRAIN
+        }
+        RowBlockView::CsrF64(v) => {
+            #[cfg(not(miri))]
+            let eligible = v.values().len() >= PARALLEL_VALIDATE_CELLS || v.n_rows() >= 4096;
+            #[cfg(miri)]
+            let eligible = v.values().len() >= 64 || v.n_rows() >= 32;
+            eligible && v.n_rows() > CSR_VALIDATE_MIN_GRAIN
+        }
+    }
+}
+
 /// Validates that `nrows * ncols` does not overflow `usize` and equals `len`, returning the
 /// checked element count `nrows * ncols`.
 #[inline]
@@ -141,10 +198,7 @@ pub fn validate_row_major_no_inf<T: FloatElement>(
     };
 
     let earliest = AtomicU64::new(u64::MAX);
-    #[cfg(not(miri))]
-    let min_grain = (PARALLEL_VALIDATE_CELLS / n_cols.max(1)).clamp(64, 4096);
-    #[cfg(miri)]
-    let min_grain = (PARALLEL_VALIDATE_CELLS / n_cols.max(1)).clamp(8, 32);
+    let min_grain = dense_validate_min_grain(n_cols);
 
     pool.for_each_range(n_rows, min_grain, |row_range| {
         for r in row_range {
@@ -218,10 +272,7 @@ pub fn validate_col_major_no_inf<T: FloatElement>(
     };
 
     let earliest = AtomicU64::new(u64::MAX);
-    #[cfg(not(miri))]
-    let min_grain = (PARALLEL_VALIDATE_CELLS / n_cols.max(1)).clamp(64, 4096);
-    #[cfg(miri)]
-    let min_grain = (PARALLEL_VALIDATE_CELLS / n_cols.max(1)).clamp(8, 32);
+    let min_grain = dense_validate_min_grain(n_cols);
 
     pool.for_each_range(n_rows, min_grain, |row_range| {
         let start_r = row_range.start;
@@ -317,10 +368,7 @@ pub fn validate_csr_no_inf<T: FloatElement>(
     };
 
     let earliest = AtomicU64::new(u64::MAX);
-    #[cfg(not(miri))]
-    let min_grain = 256usize;
-    #[cfg(miri)]
-    let min_grain = 16usize;
+    let min_grain = CSR_VALIDATE_MIN_GRAIN;
 
     pool.for_each_range(n_rows, min_grain, |row_range| {
         for r in row_range {
@@ -1759,6 +1807,49 @@ mod tests {
                 value,
             }) if value == f64::INFINITY
         ));
+    }
+
+    #[test]
+    fn would_parallelize_validate_no_inf_matches_inner_dispatch_epochs() {
+        let pool = ThreadPool::new(4).expect("4T pool");
+
+        #[cfg(not(miri))]
+        let shapes: &[(usize, usize)] = &[
+            (1, 4),
+            (16, 4),
+            (32, 1000),
+            (64, 256),
+            (65, 256),
+            (256, 64),
+            (300, 64),
+        ];
+        #[cfg(miri)]
+        let shapes: &[(usize, usize)] = &[(1, 4), (8, 8), (16, 8), (32, 4)];
+
+        for &(n_rows, n_cols) in shapes {
+            let data = vec![1.0_f32; n_rows * n_cols];
+            let rm = RowMajorView::try_new(&data, n_rows, n_cols).unwrap();
+            let cm_buf = test_helpers::dense_to_col_major(&data, n_rows, n_cols);
+            let cm = ColMajorView::try_new(&cm_buf, n_rows, n_cols).unwrap();
+            let (indptr, indices, values) = test_helpers::dense_to_csr(&data, n_rows, n_cols);
+            let csr = CsrView::try_new(n_rows, n_cols, &indptr, &indices, &values).unwrap();
+
+            for view in [
+                RowBlockView::from(rm),
+                RowBlockView::from(cm),
+                RowBlockView::from(csr),
+            ] {
+                let before = pool.debug_dispatched_epoch();
+                validate_row_block_no_inf(view, Some(&pool), "test").unwrap();
+                let after = pool.debug_dispatched_epoch();
+                let dispatched = after > before;
+                assert_eq!(
+                    would_parallelize_validate_no_inf(view),
+                    dispatched,
+                    "would_parallelize_validate_no_inf mismatch for {n_rows}x{n_cols}"
+                );
+            }
+        }
     }
 }
 

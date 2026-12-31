@@ -172,6 +172,30 @@ fn is_any_pool_active() -> bool {
         .unwrap_or(false)
 }
 
+/// Returns `true` when the calling thread is currently executing inside a Rayon worker thread.
+///
+/// Always returns `false` when the optional `rayon` Cargo feature is disabled.
+#[inline]
+#[must_use]
+pub fn in_outer_rayon_worker() -> bool {
+    #[cfg(feature = "rayon")]
+    {
+        rayon::current_thread_index().is_some()
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        false
+    }
+}
+
+/// Returns `true` when the calling thread is inside either an active ArborSum [`ThreadPool`]
+/// dispatch or (when `feature = "rayon"` is enabled) an active Rayon worker thread.
+#[inline]
+#[must_use]
+pub fn is_in_parallel_worker() -> bool {
+    is_any_pool_active() || in_outer_rayon_worker()
+}
+
 fn snapshot_active_pools() -> AncestorPools {
     TLS_ACTIVE_POOLS
         .try_with(ActivePoolStack::snapshot)
@@ -336,6 +360,53 @@ impl<F: Fn(usize, usize) + Sync> WorkerTask for BroadcastTask<'_, F> {
     fn exec(&self, tid: usize) {
         (self.f)(tid, self.num_threads);
     }
+}
+
+/// Recursively partitions logical slot tokens `slots` (`0..active_threads`) across the active
+/// Rayon work-stealing pool via `rayon::join`.
+///
+/// Every token `tid in slots` is invoked at most once (and never concurrently or re-entrantly on
+/// the same stack under nested work-stealing), guaranteeing strict spatio-temporal disjointness
+/// for `PerThreadScratch` slot access (`0 <= tid < active_threads`).
+#[cfg(feature = "rayon")]
+fn rayon_run_slot_range<F>(slots: Range<usize>, run_slot: &F)
+where
+    F: Fn(usize) + Sync,
+{
+    let count = slots.end - slots.start;
+    debug_assert!(count >= 1);
+    if count == 1 {
+        run_slot(slots.start);
+    } else {
+        let mid = slots.start + (count / 2);
+        rayon::join(
+            || rayon_run_slot_range(slots.start..mid, run_slot),
+            || rayon_run_slot_range(mid..slots.end, run_slot),
+        );
+    }
+}
+
+/// Dispatches `task` across logical slot tokens `0..active_threads` on the active Rayon pool,
+/// propagating any outer ArborSum pool ancestry and maintaining LIFO `TLS_ACTIVE_POOLS` guards.
+#[cfg(feature = "rayon")]
+fn dispatch_rayon_task<T: WorkerTask>(pool_id: u64, task: &T, active_threads: usize) {
+    if active_threads <= 1 {
+        task.exec(0);
+        return;
+    }
+    let ancestors = if is_any_pool_active() {
+        Some(snapshot_active_pools())
+    } else {
+        None
+    };
+    let epoch_task = EpochTask {
+        task,
+        ancestors: ancestors.as_ref(),
+    };
+    rayon_run_slot_range(0..active_threads, &|tid| {
+        let _pool_guard = TlsPoolGuard::push(pool_id);
+        epoch_task.exec(tid);
+    });
 }
 
 /// Thin 16-byte provenance-preserving job descriptor (zero fat-pointer transmutation).
@@ -697,6 +768,40 @@ fn worker_main(shared: Arc<SharedState>, pool_id: u64, worker_tid: usize) {
     }
 }
 
+/// Parallel execution runtime backing a [`ThreadPool`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ParallelBackend {
+    /// ArborSum's topology-aware, zero-allocation spin-then-park barrier thread pool (default).
+    #[default]
+    Native,
+    /// Work-stealing execution on the caller's active Rayon thread pool
+    /// (available when Cargo feature `rayon` is enabled).
+    #[cfg(feature = "rayon")]
+    Rayon,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PoolOrigin {
+    /// Isolated pool created via `ThreadPool::new` / `with_spin_iters` / `from_config`.
+    Owned,
+    /// Shared pool leased from `GLOBAL_POOL_CACHE` via `ThreadPool::cached` / `from_config_cached`.
+    Cached,
+}
+
+#[derive(Clone)]
+enum PoolBackend {
+    /// Zero-worker 1-thread inline execution (`0` heap allocations, `0` OS threads).
+    NativeInline,
+    /// Reference-counted multi-worker native spin-then-park runtime (`num_threads >= 2`).
+    NativeShared {
+        runtime: Arc<PoolRuntime>,
+        origin: PoolOrigin,
+    },
+    /// Zero-allocation logical slot dispatcher over the active Rayon registry (`num_threads >= 1`).
+    #[cfg(feature = "rayon")]
+    Rayon,
+}
+
 struct PoolRuntime {
     shared: Arc<SharedState>,
     /// Serializes concurrent external dispatches and holds the monotonic pool epoch counter.
@@ -704,16 +809,113 @@ struct PoolRuntime {
     workers: Vec<JoinHandle<()>>,
 }
 
-/// Scoped, zero-allocation spin-then-park barrier thread pool.
+impl PoolRuntime {
+    fn spawn(pool_id: u64, num_threads: usize, spin_iters: u32) -> Result<Self> {
+        debug_assert!(num_threads >= 2);
+        let num_workers = num_threads - 1;
+        let shared = Arc::new(SharedState::new(num_workers, spin_iters));
+
+        // Construct `Self` before spawning so that if spawning worker `k` fails, `Drop for
+        // PoolRuntime` signals shutdown and cleanly joins workers `1..k`.
+        let mut runtime = Self {
+            shared: Arc::clone(&shared),
+            dispatch_lock: Mutex::new(0u64),
+            workers: Vec::with_capacity(num_workers),
+        };
+
+        for worker_tid in 1..num_threads {
+            let worker_shared = Arc::clone(&shared);
+            let handle = thread::Builder::new()
+                .name(format!("arborsum-w{worker_tid}"))
+                .spawn(move || worker_main(worker_shared, pool_id, worker_tid))
+                .map_err(|err| ArborError::Io {
+                    context: "ThreadPool::spawn",
+                    message: format!("failed to spawn worker thread {worker_tid}: {err}"),
+                })?;
+            runtime.workers.push(handle);
+        }
+
+        Ok(runtime)
+    }
+}
+
+impl Drop for PoolRuntime {
+    fn drop(&mut self) {
+        self.shared.state.store(SHUTDOWN_STATE, Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let mut parked_lo = self.shared.parked_mask.load(Ordering::Acquire);
+        while parked_lo != 0 {
+            let w_idx = parked_lo.trailing_zeros() as usize;
+            parked_lo &= parked_lo - 1;
+            let slot = &self.shared.workers[w_idx].value;
+            let _wake_guard = slot.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+            slot.wake_cv.notify_one();
+        }
+        if self.shared.num_workers > 64 && self.shared.parked_extra.load(Ordering::Acquire) != 0 {
+            for slot_padded in self.shared.workers.iter().skip(64) {
+                let slot = &slot_padded.value;
+                if slot.parked_hi.load(Ordering::Acquire) {
+                    let _wake_guard = slot.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    slot.wake_cv.notify_one();
+                }
+            }
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Structural associativity of the process-wide warm pool cache (analogous to an 8-way associative
+/// hardware cache; independent of CPU model or dataset shape).
+const MAX_CACHE_SLOTS: usize = 8;
+
+struct CacheEntry {
+    pool_id: u64,
+    num_threads: usize,
+    spin_iters: u32,
+    last_used: u64,
+    runtime: Arc<PoolRuntime>,
+}
+
+struct PoolCacheState {
+    clock: u64,
+    slots: [Option<CacheEntry>; MAX_CACHE_SLOTS],
+}
+
+impl PoolCacheState {
+    const fn new() -> Self {
+        Self {
+            clock: 0,
+            slots: [const { None }; MAX_CACHE_SLOTS],
+        }
+    }
+
+    #[inline]
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+}
+
+static GLOBAL_POOL_CACHE: Mutex<PoolCacheState> = Mutex::new(PoolCacheState::new());
+
+/// Scoped, zero-allocation parallel execution pool handle.
 ///
 /// The calling thread participates as thread `0`, while `num_threads - 1` persistent background
-/// workers execute threads `1..num_threads`. When `num_threads == 1`, zero background threads are
-/// spawned and all operations execute inline without synchronization.
+/// workers execute threads `1..num_threads` (or logical slot tokens `0..num_threads` on the
+/// optional `rayon` backend). When `num_threads == 1`, zero background threads are spawned and
+/// all operations execute inline without synchronization.
+///
+/// Cloning a [`ThreadPool`] is an `O(1)` zero-heap-allocation handle copy (`Arc::clone` for
+/// multi-thread native pools, register copy for 1-thread inline and Rayon handles). Background
+/// worker threads for native pools shut down and join cleanly when the last handle drops.
+#[derive(Clone)]
 pub struct ThreadPool {
     pool_id: u64,
     num_threads: usize,
     spin_iters: u32,
-    runtime: Option<PoolRuntime>,
+    backend: PoolBackend,
 }
 
 impl fmt::Debug for ThreadPool {
@@ -722,24 +924,24 @@ impl fmt::Debug for ThreadPool {
             .field("pool_id", &self.pool_id)
             .field("num_threads", &self.num_threads)
             .field("spin_iters", &self.spin_iters)
+            .field("backend", &self.backend())
             .finish()
     }
 }
 
 impl ThreadPool {
-    /// Creates a scoped barrier thread pool with `num_threads` total execution threads
-    /// (`num_threads - 1` persistent background workers plus caller thread `0`).
-    ///
-    /// When `num_threads == 1`, spawns zero background OS threads.
-    /// Rejects `num_threads == 0` or `num_threads > MAX_POOL_THREADS` with
-    /// [`ArborError::InvalidConfig`].
-    pub fn new(num_threads: usize) -> Result<Self> {
-        Self::with_spin_iters(num_threads, DEFAULT_SPIN_ITERS)
+    #[inline]
+    const fn inline_with_id(pool_id: u64, spin_iters: u32) -> Self {
+        Self {
+            pool_id,
+            num_threads: 1,
+            spin_iters,
+            backend: PoolBackend::NativeInline,
+        }
     }
 
-    /// Creates a thread pool with an explicit spin-iteration budget before OS condition-variable
-    /// parking.
-    pub fn with_spin_iters(num_threads: usize, spin_iters: u32) -> Result<Self> {
+    /// Validates that `num_threads` is in `1..=MAX_POOL_THREADS`.
+    pub fn validate_num_threads(num_threads: usize) -> Result<()> {
         if num_threads == 0 {
             return Err(ArborError::InvalidConfig {
                 field: "num_threads",
@@ -752,61 +954,340 @@ impl ThreadPool {
                 reason: format!("must be <= {MAX_POOL_THREADS}, got {num_threads}"),
             });
         }
+        Ok(())
+    }
+
+    /// Returns the execution backend powering this [`ThreadPool`].
+    #[inline]
+    #[must_use]
+    pub const fn backend(&self) -> ParallelBackend {
+        match self.backend {
+            PoolBackend::NativeInline | PoolBackend::NativeShared { .. } => ParallelBackend::Native,
+            #[cfg(feature = "rayon")]
+            PoolBackend::Rayon => ParallelBackend::Rayon,
+        }
+    }
+
+    /// Creates an isolated scoped barrier thread pool with `num_threads` total execution threads
+    /// (`num_threads - 1` persistent background workers plus caller thread `0`).
+    ///
+    /// When `num_threads == 1`, spawns zero background OS threads.
+    /// Rejects `num_threads == 0` or `num_threads > MAX_POOL_THREADS` with
+    /// [`ArborError::InvalidConfig`].
+    pub fn new(num_threads: usize) -> Result<Self> {
+        Self::with_spin_iters(num_threads, DEFAULT_SPIN_ITERS)
+    }
+
+    /// Creates an isolated thread pool with an explicit spin-iteration budget before OS
+    /// condition-variable parking.
+    pub fn with_spin_iters(num_threads: usize, spin_iters: u32) -> Result<Self> {
+        Self::validate_num_threads(num_threads)?;
 
         let pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
         if num_threads == 1 {
-            return Ok(Self {
-                pool_id,
-                num_threads: 1,
-                spin_iters,
-                runtime: None,
-            });
+            return Ok(Self::inline_with_id(pool_id, spin_iters));
         }
 
-        let num_workers = num_threads - 1;
-        let shared = Arc::new(SharedState::new(num_workers, spin_iters));
-
-        // Wrap early in `Self` so that if spawning worker `k` fails, `Drop for ThreadPool`
-        // signals shutdown and cleanly joins workers `1..k`.
-        let mut pool = Self {
+        let runtime = Arc::new(PoolRuntime::spawn(pool_id, num_threads, spin_iters)?);
+        Ok(Self {
             pool_id,
             num_threads,
             spin_iters,
-            runtime: Some(PoolRuntime {
-                shared: Arc::clone(&shared),
-                dispatch_lock: Mutex::new(0u64),
-                workers: Vec::with_capacity(num_workers),
-            }),
-        };
+            backend: PoolBackend::NativeShared {
+                runtime,
+                origin: PoolOrigin::Owned,
+            },
+        })
+    }
 
-        for worker_tid in 1..num_threads {
-            let worker_shared = Arc::clone(&shared);
-            let handle = thread::Builder::new()
-                .name(format!("arborsum-w{worker_tid}"))
-                .spawn(move || worker_main(worker_shared, pool_id, worker_tid))
-                .map_err(|err| ArborError::Io {
-                    context: "ThreadPool::spawn",
-                    message: format!("failed to spawn worker thread {worker_tid}: {err}"),
-                })?;
-            if let Some(runtime) = pool.runtime.as_mut() {
-                runtime.workers.push(handle);
+    /// Resolves the effective thread count for `config` honoring explicit `num_threads`,
+    /// nested-worker collapse (`is_in_parallel_worker() -> 1`), and cached topology +
+    /// `RAYON_NUM_THREADS` bounds.
+    pub fn resolve_effective_threads(config: &ParallelismConfig) -> Result<usize> {
+        if let Some(n) = config.num_threads {
+            Self::validate_num_threads(n)?;
+            return Ok(n);
+        }
+        if is_in_parallel_worker() {
+            return Ok(1);
+        }
+        CpuTopology::get().resolve_num_threads(config)
+    }
+
+    /// Creates an isolated native [`ThreadPool`] sized from `config`.
+    ///
+    /// Explicit thread counts bypass topology detection. Auto-sized pools run inline inside
+    /// an active ArborSum or outer Rayon worker and respect a positive `RAYON_NUM_THREADS` cap
+    /// when running outside one.
+    pub fn from_config(config: &ParallelismConfig) -> Result<Self> {
+        let n = Self::resolve_effective_threads(config)?;
+        Self::new(n)
+    }
+
+    /// Acquires a warm native [`ThreadPool`] handle from the process-wide bounded pool cache,
+    /// sized from `config` (zero heap allocations and zero OS thread spawns on cache hit).
+    pub fn from_config_cached(config: &ParallelismConfig) -> Result<Self> {
+        let n = Self::resolve_effective_threads(config)?;
+        Self::cached(n)
+    }
+
+    /// Constructs or acquires a [`ThreadPool`] sized from `config` on the requested `backend`.
+    pub fn from_config_with_backend(
+        config: &ParallelismConfig,
+        backend: ParallelBackend,
+    ) -> Result<Self> {
+        match backend {
+            ParallelBackend::Native => Self::from_config_cached(config),
+            #[cfg(feature = "rayon")]
+            ParallelBackend::Rayon => Self::rayon_from_config(config),
+        }
+    }
+
+    /// Creates a zero-allocation [`ThreadPool`] dispatching up to `num_threads` logical slots
+    /// onto the caller's active Rayon thread pool (including any enclosing
+    /// `rayon::ThreadPool::install` scope).
+    #[cfg(feature = "rayon")]
+    pub fn rayon(num_threads: usize) -> Result<Self> {
+        Self::validate_num_threads(num_threads)?;
+        let pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
+        Ok(Self {
+            pool_id,
+            num_threads,
+            spin_iters: 0,
+            backend: PoolBackend::Rayon,
+        })
+    }
+
+    /// Creates a zero-allocation Rayon-backed [`ThreadPool`] sized to the currently active
+    /// Rayon pool (`rayon::current_num_threads().clamp(1, MAX_POOL_THREADS)`).
+    #[cfg(feature = "rayon")]
+    #[must_use]
+    pub fn rayon_current() -> Self {
+        let n = rayon::current_num_threads().clamp(1, MAX_POOL_THREADS);
+        let pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
+        Self {
+            pool_id,
+            num_threads: n,
+            spin_iters: 0,
+            backend: PoolBackend::Rayon,
+        }
+    }
+
+    /// Creates a Rayon-backed [`ThreadPool`] sized from `config`.
+    ///
+    /// Explicit `Some(n)` is honored verbatim; automatic `None` collapses to `1` thread when
+    /// already executing inside an active ArborSum or outer Rayon worker, and otherwise sizes to
+    /// `rayon::current_num_threads()`.
+    #[cfg(feature = "rayon")]
+    pub fn rayon_from_config(config: &ParallelismConfig) -> Result<Self> {
+        if let Some(n) = config.num_threads {
+            return Self::rayon(n);
+        }
+        if is_in_parallel_worker() {
+            return Self::rayon(1);
+        }
+        Self::rayon(rayon::current_num_threads().clamp(1, MAX_POOL_THREADS))
+    }
+
+    /// Acquires a warm native [`ThreadPool`] handle with `num_threads` threads from the bounded
+    /// process-wide cache (`0` OS thread spawns and `0` heap allocations on cache hit).
+    pub fn cached(num_threads: usize) -> Result<Self> {
+        Self::cached_with_spin_iters(num_threads, DEFAULT_SPIN_ITERS)
+    }
+
+    /// Acquires a warm native [`ThreadPool`] handle with explicit `spin_iters` from the bounded
+    /// process-wide cache.
+    pub fn cached_with_spin_iters(num_threads: usize, spin_iters: u32) -> Result<Self> {
+        Self::validate_num_threads(num_threads)?;
+        if num_threads == 1 {
+            let pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
+            return Ok(Self::inline_with_id(pool_id, spin_iters));
+        }
+
+        let w = num_threads - 1;
+        let host_par = CpuTopology::get()
+            .available_parallelism()
+            .clamp(1, MAX_POOL_THREADS);
+        let max_budget = host_par.saturating_mul(2);
+
+        if w > max_budget {
+            let pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
+            let runtime = Arc::new(PoolRuntime::spawn(pool_id, num_threads, spin_iters)?);
+            return Ok(Self {
+                pool_id,
+                num_threads,
+                spin_iters,
+                backend: PoolBackend::NativeShared {
+                    runtime,
+                    origin: PoolOrigin::Cached,
+                },
+            });
+        }
+
+        // Phase 1: Fast lookup under cache mutex (0 heap allocs, 0 syscalls).
+        {
+            let mut cache = GLOBAL_POOL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut best_idle: Option<(usize, u64)> = None;
+            let mut best_leased_match: Option<(usize, u64)> = None;
+            let mut leased_workers = 0usize;
+            let mut leased_slots = 0usize;
+
+            for (idx, slot) in cache.slots.iter().enumerate() {
+                let Some(entry) = slot.as_ref() else {
+                    continue;
+                };
+                let is_leased = Arc::strong_count(&entry.runtime) > 1;
+                if is_leased {
+                    leased_workers = leased_workers.saturating_add(entry.num_threads - 1);
+                    leased_slots += 1;
+                }
+                if entry.num_threads == num_threads && entry.spin_iters == spin_iters {
+                    if !is_leased {
+                        if best_idle.is_none_or(|(_, t)| entry.last_used >= t) {
+                            best_idle = Some((idx, entry.last_used));
+                        }
+                    } else if best_leased_match.is_none_or(|(_, t)| entry.last_used < t) {
+                        best_leased_match = Some((idx, entry.last_used));
+                    }
+                }
+            }
+
+            if let Some((idx, _)) = best_idle {
+                let tick = cache.next_tick();
+                let entry = cache.slots[idx].as_mut().unwrap();
+                entry.last_used = tick;
+                let pool_id = entry.pool_id;
+                let runtime = Arc::clone(&entry.runtime);
+                return Ok(Self {
+                    pool_id,
+                    num_threads,
+                    spin_iters,
+                    backend: PoolBackend::NativeShared {
+                        runtime,
+                        origin: PoolOrigin::Cached,
+                    },
+                });
+            }
+
+            let can_admit =
+                leased_workers.saturating_add(w) <= max_budget && leased_slots < MAX_CACHE_SLOTS;
+            if !can_admit && let Some((idx, _)) = best_leased_match {
+                let tick = cache.next_tick();
+                let entry = cache.slots[idx].as_mut().unwrap();
+                entry.last_used = tick;
+                let pool_id = entry.pool_id;
+                let runtime = Arc::clone(&entry.runtime);
+                return Ok(Self {
+                    pool_id,
+                    num_threads,
+                    spin_iters,
+                    backend: PoolBackend::NativeShared {
+                        runtime,
+                        origin: PoolOrigin::Cached,
+                    },
+                });
             }
         }
 
-        Ok(pool)
+        // Phase 2: Spawn outside GLOBAL_POOL_CACHE lock.
+        let pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
+        let runtime = Arc::new(PoolRuntime::spawn(pool_id, num_threads, spin_iters)?);
+
+        // Phase 3: Admit & collect LRU idle evictions into stack array.
+        let mut evicted: [Option<Arc<PoolRuntime>>; MAX_CACHE_SLOTS] =
+            [const { None }; MAX_CACHE_SLOTS];
+        let mut evicted_len = 0usize;
+        {
+            let mut cache = GLOBAL_POOL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut total_workers: usize = cache
+                .slots
+                .iter()
+                .flatten()
+                .map(|e| e.num_threads - 1)
+                .sum();
+            let mut occupied_slots: usize = cache.slots.iter().flatten().count();
+
+            while total_workers.saturating_add(w) > max_budget || occupied_slots >= MAX_CACHE_SLOTS
+            {
+                let mut lru_idle: Option<(usize, u64)> = None;
+                for (idx, slot) in cache.slots.iter().enumerate() {
+                    if let Some(entry) = slot.as_ref()
+                        && Arc::strong_count(&entry.runtime) == 1
+                        && lru_idle.is_none_or(|(_, t)| entry.last_used < t)
+                    {
+                        lru_idle = Some((idx, entry.last_used));
+                    }
+                }
+                let Some((evict_idx, _)) = lru_idle else {
+                    break;
+                };
+                let removed = cache.slots[evict_idx].take().unwrap();
+                total_workers -= removed.num_threads - 1;
+                occupied_slots -= 1;
+                evicted[evicted_len] = Some(removed.runtime);
+                evicted_len += 1;
+            }
+
+            if total_workers.saturating_add(w) <= max_budget
+                && let Some(free_idx) = cache.slots.iter().position(Option::is_none)
+            {
+                let tick = cache.next_tick();
+                cache.slots[free_idx] = Some(CacheEntry {
+                    pool_id,
+                    num_threads,
+                    spin_iters,
+                    last_used: tick,
+                    runtime: Arc::clone(&runtime),
+                });
+            }
+        }
+
+        // Phase 4: Join any evicted idle worker threads strictly outside GLOBAL_POOL_CACHE.
+        drop(evicted);
+
+        Ok(Self {
+            pool_id,
+            num_threads,
+            spin_iters,
+            backend: PoolBackend::NativeShared {
+                runtime,
+                origin: PoolOrigin::Cached,
+            },
+        })
     }
 
-    /// Explicit thread counts bypass topology detection. Auto-sized pools run
-    /// inline inside an ArborSum dispatch and respect a positive
-    /// `RAYON_NUM_THREADS` cap when running outside one.
-    pub fn from_config(config: &ParallelismConfig) -> Result<Self> {
-        if let Some(n) = config.num_threads {
-            return Self::new(n);
+    /// Evicts and joins all currently unleased warm pools in the process-wide cache.
+    pub fn clear_cache() {
+        let mut evicted: [Option<Arc<PoolRuntime>>; MAX_CACHE_SLOTS] =
+            [const { None }; MAX_CACHE_SLOTS];
+        let mut n = 0usize;
+        {
+            let mut cache = GLOBAL_POOL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            for slot in &mut cache.slots {
+                if slot
+                    .as_ref()
+                    .is_some_and(|e| Arc::strong_count(&e.runtime) == 1)
+                {
+                    evicted[n] = Some(slot.take().unwrap().runtime);
+                    n += 1;
+                }
+            }
         }
-        if is_any_pool_active() {
-            return Self::new(1);
+        drop(evicted);
+    }
+
+    /// Test-only helper returning the highest dispatched worker epoch on a native pool (`0` when
+    /// no background worker epoch has ever been dispatched).
+    #[cfg(test)]
+    pub(crate) fn debug_dispatched_epoch(&self) -> u64 {
+        match &self.backend {
+            PoolBackend::NativeShared { runtime, .. } => {
+                runtime.shared.state.load(Ordering::Acquire) >> 16
+            }
+            PoolBackend::NativeInline => 0,
+            #[cfg(feature = "rayon")]
+            PoolBackend::Rayon => 0,
         }
-        Self::new(CpuTopology::detect().resolve_num_threads(config)?)
     }
 
     /// Total execution threads (`>= 1`, including the caller thread).
@@ -849,6 +1330,11 @@ impl ThreadPool {
             active_threads,
             f: &f,
         };
+        #[cfg(feature = "rayon")]
+        if matches!(self.backend, PoolBackend::Rayon) {
+            dispatch_rayon_task(self.pool_id, &task, active_threads);
+            return;
+        }
         if !self.try_dispatch_task(&task, active_threads) {
             let _inline_guard = TlsPoolGuard::push(self.pool_id);
             f(0..len);
@@ -885,6 +1371,11 @@ impl ThreadPool {
             next_idx: CachePadded::new(AtomicUsize::new(0)),
             f: &f,
         };
+        #[cfg(feature = "rayon")]
+        if matches!(self.backend, PoolBackend::Rayon) {
+            dispatch_rayon_task(self.pool_id, &task, active_threads);
+            return;
+        }
         if !self.try_dispatch_task(&task, active_threads) {
             let _inline_guard = TlsPoolGuard::push(self.pool_id);
             f(0, 0..len);
@@ -923,6 +1414,11 @@ impl ThreadPool {
             num_threads: active_threads,
             f: &f,
         };
+        #[cfg(feature = "rayon")]
+        if matches!(self.backend, PoolBackend::Rayon) {
+            dispatch_rayon_task(self.pool_id, &task, active_threads);
+            return;
+        }
         if !self.try_dispatch_task(&task, active_threads) {
             let _inline_guard = TlsPoolGuard::push(self.pool_id);
             for tid in 0..active_threads {
@@ -952,7 +1448,7 @@ impl ThreadPool {
     /// `dispatch_lock` is already held elsewhere, instructing the caller to fall back to inline
     /// execution to avoid cross-pool AB-BA deadlocks.
     fn try_dispatch_task<T: WorkerTask>(&self, task: &T, active_threads: usize) -> bool {
-        let Some(runtime) = self.runtime.as_ref() else {
+        let PoolBackend::NativeShared { runtime, origin } = &self.backend else {
             task.exec(0);
             return true;
         };
@@ -965,7 +1461,9 @@ impl ThreadPool {
         }
 
         let nested = is_any_pool_active();
-        let mut epoch_counter = if nested {
+        let use_try_lock =
+            nested || in_outer_rayon_worker() || matches!(origin, PoolOrigin::Cached);
+        let mut epoch_counter = if use_try_lock {
             match runtime.dispatch_lock.try_lock() {
                 Ok(guard) => guard,
                 Err(TryLockError::Poisoned(err)) => err.into_inner(),
@@ -1045,40 +1543,6 @@ impl ThreadPool {
     }
 }
 
-impl Drop for ThreadPool {
-    fn drop(&mut self) {
-        if let Some(mut runtime) = self.runtime.take() {
-            runtime
-                .shared
-                .state
-                .store(SHUTDOWN_STATE, Ordering::Release);
-            core::sync::atomic::fence(Ordering::SeqCst);
-            let mut parked_lo = runtime.shared.parked_mask.load(Ordering::Acquire);
-            while parked_lo != 0 {
-                let w_idx = parked_lo.trailing_zeros() as usize;
-                parked_lo &= parked_lo - 1;
-                let slot = &runtime.shared.workers[w_idx].value;
-                let _wake_guard = slot.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
-                slot.wake_cv.notify_one();
-            }
-            if runtime.shared.num_workers > 64
-                && runtime.shared.parked_extra.load(Ordering::Acquire) != 0
-            {
-                for slot_padded in runtime.shared.workers.iter().skip(64) {
-                    let slot = &slot_padded.value;
-                    if slot.parked_hi.load(Ordering::Acquire) {
-                        let _wake_guard = slot.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
-                        slot.wake_cv.notify_one();
-                    }
-                }
-            }
-            for handle in runtime.workers.drain(..) {
-                let _ = handle.join();
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use core::sync::atomic::AtomicUsize;
@@ -1123,7 +1587,7 @@ mod tests {
         let pool = ThreadPool::new(1).expect("1-thread pool must succeed");
         assert_eq!(pool.num_threads(), 1);
         assert_eq!(pool.spin_iters(), DEFAULT_SPIN_ITERS);
-        assert!(pool.runtime.is_none());
+        assert!(matches!(pool.backend, PoolBackend::NativeInline));
         assert!(format!("{pool:?}").contains("ThreadPool"));
 
         let caller_tid = thread::current().id();
@@ -1181,7 +1645,9 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 2);
 
         // Verify zero worker epochs were dispatched during inline bypasses.
-        let runtime = pool.runtime.as_ref().expect("4T pool has runtime");
+        let PoolBackend::NativeShared { runtime, .. } = &pool.backend else {
+            panic!("4T pool has runtime");
+        };
         assert_eq!(runtime.shared.state.load(Ordering::Acquire), 0);
         for slot in runtime.shared.workers.iter() {
             assert_eq!(slot.value.done_epoch.load(Ordering::Acquire), 0);
@@ -1215,7 +1681,9 @@ mod tests {
         assert_eq!(mask.load(Ordering::Relaxed), 0b111);
 
         // Only workers 0 and 1 (threads 1 and 2) executed epoch 1; workers 2..5 stayed at 0!
-        let runtime = pool.runtime.as_ref().expect("6T pool has runtime");
+        let PoolBackend::NativeShared { runtime, .. } = &pool.backend else {
+            panic!("6T pool has runtime");
+        };
         assert_eq!(
             runtime.shared.workers[0]
                 .value
@@ -1798,5 +2266,243 @@ mod tests {
                 assert_eq!(mask.load(Ordering::Relaxed), 0b1111);
             }
         }
+    }
+
+    struct ClearCacheGuard;
+    impl Drop for ClearCacheGuard {
+        fn drop(&mut self) {
+            ThreadPool::clear_cache();
+        }
+    }
+
+    #[test]
+    fn pool_clone_shares_identity_and_isolated_drop_joins_on_last_handle() {
+        let p1 = ThreadPool::new(3).expect("3T pool");
+        let p2 = p1.clone();
+        let p3 = p2.clone();
+        assert_eq!(p1.pool_id, p2.pool_id);
+        assert_eq!(p2.pool_id, p3.pool_id);
+        assert_eq!(p1.backend(), ParallelBackend::Native);
+
+        // Same-pool re-entrancy detected across cloned handles sharing `pool_id`.
+        let inner_sum = AtomicUsize::new(0);
+        p1.broadcast(|_, _| {
+            p2.for_each_range(12, 2, |r| {
+                inner_sum.fetch_add(r.sum::<usize>(), Ordering::Relaxed);
+            });
+        });
+        assert_eq!(
+            inner_sum.load(Ordering::Relaxed),
+            3 * (0..12).sum::<usize>()
+        );
+
+        drop(p1);
+        drop(p2);
+        // Last handle still runs cleanly before joining on drop.
+        let mask = AtomicUsize::new(0);
+        p3.broadcast(|tid, n| {
+            assert_eq!(n, 3);
+            mask.fetch_or(1usize << tid, Ordering::Relaxed);
+        });
+        assert_eq!(mask.load(Ordering::Relaxed), 0b111);
+        drop(p3);
+    }
+
+    #[test]
+    fn pool_cached_reuse_and_bounded_eviction() {
+        let _guard = ClearCacheGuard;
+        ThreadPool::clear_cache();
+
+        // 1T cached bypasses cache lock and spawns 0 workers.
+        let p1 = ThreadPool::cached(1).expect("1T cached");
+        assert!(matches!(p1.backend, PoolBackend::NativeInline));
+        assert_eq!(p1.backend(), ParallelBackend::Native);
+
+        // Warm 2T cached pool, drop handle, re-acquire -> identical pool_id (0 OS spawns).
+        let a = ThreadPool::cached(2).expect("2T cached");
+        let id_a = a.pool_id;
+        a.broadcast(|_, _| {});
+        drop(a);
+
+        let b = ThreadPool::cached(2).expect("2T cached hit");
+        assert_eq!(b.pool_id, id_a, "cache hit must reuse existing runtime");
+        drop(b);
+
+        // Bounded eviction check: sweep thread counts up to `max_budget` + oversized request.
+        let host_par = CpuTopology::get()
+            .available_parallelism()
+            .clamp(1, MAX_POOL_THREADS);
+        let max_budget = host_par.saturating_mul(2);
+
+        #[cfg(miri)]
+        let sweep_max = 3usize;
+        #[cfg(not(miri))]
+        let sweep_max = (host_par + 4).min(16);
+
+        for n in 2..=sweep_max {
+            let p = ThreadPool::cached(n).expect("cached pool");
+            let mask = AtomicUsize::new(0);
+            p.broadcast(|tid, _| {
+                if tid < usize::BITS as usize {
+                    mask.fetch_or(1usize << tid, Ordering::Relaxed);
+                }
+            });
+            drop(p);
+
+            let cache = GLOBAL_POOL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let total_workers: usize = cache
+                .slots
+                .iter()
+                .flatten()
+                .map(|e| e.num_threads - 1)
+                .sum();
+            let occupied_slots = cache.slots.iter().flatten().count();
+            assert!(
+                total_workers <= max_budget,
+                "retained workers {total_workers} exceeded budget {max_budget}"
+            );
+            assert!(occupied_slots <= MAX_CACHE_SLOTS);
+        }
+
+        // Oversized request (`w > max_budget`) bypasses cache insertion and joins on drop.
+        #[cfg(not(miri))]
+        if max_budget + 2 <= MAX_POOL_THREADS {
+            let oversized_n = max_budget + 2;
+            let over = ThreadPool::cached(oversized_n).expect("oversized cached");
+            assert_eq!(over.num_threads(), oversized_n);
+            let cache = GLOBAL_POOL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !cache
+                    .slots
+                    .iter()
+                    .flatten()
+                    .any(|e| e.pool_id == over.pool_id),
+                "oversized pool must not be inserted into global cache"
+            );
+            drop(cache);
+            drop(over);
+        }
+
+        ThreadPool::clear_cache();
+        let cache = GLOBAL_POOL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            cache.slots.iter().flatten().count(),
+            0,
+            "clear_cache must drain all unleased entries"
+        );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn pool_rayon_slot_token_scratch_disjointness_and_reentrant_steal() {
+        use crate::arena::PerThreadScratch;
+        use core::cell::Cell;
+
+        struct NonSyncState {
+            sum: Cell<u64>,
+            visits: Cell<usize>,
+        }
+        impl Default for NonSyncState {
+            fn default() -> Self {
+                Self {
+                    sum: Cell::new(0),
+                    visits: Cell::new(0),
+                }
+            }
+        }
+
+        // Use a scoped Rayon pool so Miri joins all workers cleanly before process exit.
+        let scoped_rayon = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("scoped rayon pool");
+
+        scoped_rayon.install(|| {
+            assert!(in_outer_rayon_worker());
+            assert!(is_in_parallel_worker());
+
+            // 1. Auto-config collapses inside outer Rayon worker.
+            let auto = ThreadPool::rayon_from_config(&ParallelismConfig::default()).unwrap();
+            assert_eq!(auto.num_threads(), 1);
+            assert_eq!(auto.backend(), ParallelBackend::Rayon);
+            assert_eq!(ThreadPool::rayon_current().num_threads(), 4);
+
+            // 2. Explicit Rayon pool with `num_threads > physical_rayon_threads` (6 > 4)
+            //    exercising `PerThreadScratch<NonSyncState>` + intentional nested `rayon::join`
+            //    work-stealing (Counterexample C soundness proof under Miri!).
+            let pool = ThreadPool::rayon(6).expect("6-slot rayon pool");
+            let mut scratch = PerThreadScratch::<NonSyncState>::try_new_default(6).unwrap();
+            scratch
+                .for_each_dynamic(&pool, 24, 1, |tid, state, range| {
+                    assert!(tid < 6);
+                    // Force a nested Rayon wait latch to trigger same-OS-thread work-stealing.
+                    let (a, b) = rayon::join(|| range.start as u64, || range.end as u64);
+                    state.sum.set(state.sum.get() + a + b);
+                    state.visits.set(state.visits.get() + 1);
+                })
+                .unwrap();
+            let total_visits: usize = scratch.iter().map(|s| s.visits.get()).sum();
+            let total_sum: u64 = scratch.iter().map(|s| s.sum.get()).sum();
+            assert_eq!(total_visits, 24);
+            let expected_sum: u64 = (0..24u64).map(|i| i + (i + 1)).sum();
+            assert_eq!(total_sum, expected_sum);
+
+            // 3. Subset dispatch (`len = 3 < 6`) touches ONLY slots `0..3`, never `3..6`!
+            for s in scratch.iter_mut() {
+                s.sum.set(0);
+                s.visits.set(0);
+            }
+            scratch
+                .for_each_dynamic(&pool, 3, 1, |tid, state, range| {
+                    assert!(tid < 3, "subset dispatch must only use tid in 0..3");
+                    state.sum.set(state.sum.get() + range.start as u64 + 1);
+                    state.visits.set(state.visits.get() + 1);
+                })
+                .unwrap();
+            for s in scratch.iter().skip(3) {
+                assert_eq!(s.visits.get(), 0, "unused tail slot must remain untouched");
+                assert_eq!(s.sum.get(), 0);
+            }
+            assert_eq!(scratch.iter().take(3).map(|s| s.sum.get()).sum::<u64>(), 6);
+
+            // 4. ZST `PerThreadScratch<()>` strict provenance test.
+            let mut zst_scratch = PerThreadScratch::<()>::try_new_default(6).unwrap();
+            let zst_hits = AtomicUsize::new(0);
+            zst_scratch
+                .for_each_thread(&pool, |tid, unit| {
+                    let () = *unit;
+                    zst_hits.fetch_or(1usize << tid, Ordering::Relaxed);
+                })
+                .unwrap();
+            assert_eq!(zst_hits.load(Ordering::Relaxed), (1usize << 6) - 1);
+        });
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn pool_rayon_panic_synchronizes_stack_borrow() {
+        let scoped_rayon = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .expect("scoped rayon pool");
+
+        scoped_rayon.install(|| {
+            let pool = ThreadPool::rayon(4).expect("4-slot rayon pool");
+            let observed = AtomicU64::new(0);
+            let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                let stack_data: [u64; 16] = core::array::from_fn(|i| (i as u64) + 1);
+                pool.broadcast(|tid, _| {
+                    if tid == 2 {
+                        panic!("rayon-slot-boom");
+                    }
+                    let s: u64 = stack_data.iter().sum();
+                    observed.fetch_add(s, Ordering::Relaxed);
+                });
+            }));
+            let payload = res.expect_err("rayon slot panic must propagate");
+            let msg = payload.downcast_ref::<&'static str>().copied();
+            assert_eq!(msg, Some("rayon-slot-boom"));
+            assert!(observed.load(Ordering::Relaxed) >= (1..=16u64).sum());
+        });
     }
 }

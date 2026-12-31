@@ -75,9 +75,6 @@ const F32_ORDER_KEY_MAX_FINITE: u32 = 0xff7f_ffff;
 /// Order key for canonical `+0.0_f32` (`0x0000_0000 ^ 0x8000_0000`).
 const F32_ORDER_KEY_ZERO: u32 = 0x8000_0000;
 
-/// Minimum `(rows * trees)` work units before convenience allocating predict methods spawn a pool.
-const CONVENIENCE_PARALLEL_PREDICT_WORK: usize = 8_192;
-
 /// Minimum node sample count before intra-node feature-parallel CART evaluation is considered.
 const MIN_PARALLEL_CART_NODE_SAMPLES: usize = 256;
 
@@ -11592,7 +11589,7 @@ impl ExactCustomForestBuilder {
         leaf_targets: Option<&[f64]>,
     ) -> core::result::Result<FittedExactCustomForest, CustomFitError<R::Error>> {
         self.validate()?;
-        let pool = ThreadPool::from_config(&self.parallelism)?;
+        let pool = ThreadPool::from_config_cached(&self.parallelism)?;
         self.fit_block_with_ctx_and_pool(
             view,
             sample_splits,
@@ -13090,16 +13087,17 @@ impl FittedExactCustomForest {
     /// # Errors
     /// Propagates any shape, invalid-float, or pool error.
     pub fn predict_block(&self, view: RowBlockView<'_>) -> Result<Vec<f64>> {
-        let work = view
-            .n_rows()
-            .saturating_mul(self.ensemble.num_trees().max(1));
-        if work < CONVENIENCE_PARALLEL_PREDICT_WORK {
+        if self.builder.parallelism.num_threads == Some(1)
+            || !self
+                .ensemble
+                .would_parallelize_predict(view.n_rows(), 0..self.ensemble.num_trees())
+        {
             let mut out = vec![0.0_f64; view.n_rows()];
             self.ensemble
                 .predict_block_seq_into(view, false, &mut out)?;
             Ok(out)
         } else {
-            let pool = ThreadPool::from_config(&self.builder.parallelism)?;
+            let pool = ThreadPool::from_config_cached(&self.builder.parallelism)?;
             self.ensemble.predict_block(view, false, &pool)
         }
     }
@@ -13229,7 +13227,11 @@ impl FittedExactCustomForest {
     /// Returns [`ArborError::InvalidConfig`] if `leaf_membership == false`, or shape/float errors.
     pub fn kernel_weights_block(&self, view: RowBlockView<'_>) -> Result<SparseKernelWeights> {
         let work = view.n_rows().saturating_mul(self.ensemble.num_trees());
-        if self.leaf_membership.is_none() || work < PARALLEL_KERNEL_MIN_WORK {
+        if self.leaf_membership.is_none()
+            || view.n_rows() <= 1
+            || self.builder.parallelism.num_threads == Some(1)
+            || work < PARALLEL_KERNEL_MIN_WORK
+        {
             eval_kernel_weights_block(
                 &self.ensemble,
                 1,
@@ -13239,7 +13241,7 @@ impl FittedExactCustomForest {
                 "FittedExactCustomForest::kernel_weights_block",
             )
         } else {
-            let pool = ThreadPool::from_config(&self.builder.parallelism)?;
+            let pool = ThreadPool::from_config_cached(&self.builder.parallelism)?;
             self.kernel_weights_block_with_pool(view, &pool)
         }
     }

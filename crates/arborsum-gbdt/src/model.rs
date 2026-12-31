@@ -34,10 +34,6 @@ use crate::objective::{
 };
 use crate::split::{InteractionTracker, validate_monotone_constraints};
 
-/// Minimum `(rows * trees)` work threshold before spawning a multi-thread pool for convenience
-/// allocating batch predictions when the caller does not supply an existing [`ThreadPool`].
-const CONVENIENCE_PARALLEL_PREDICT_WORK: usize = 8_192;
-
 /// Minimum `(rows * cols)` cell count before parallelizing upfront validation-block quantization.
 const PARALLEL_EVAL_QUANT_CELLS: usize = 16_384;
 
@@ -483,7 +479,7 @@ impl GbdtBooster {
         targets: &[f32],
         options: FitOptions<'_>,
     ) -> Result<GbdtModel> {
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
+        let pool = ThreadPool::from_config_cached(&self.config.parallelism)?;
         self.fit_block_targets_with_pool(features, FloatSlice::F32(targets), options, &pool)
     }
 
@@ -512,7 +508,7 @@ impl GbdtBooster {
         targets: &[f64],
         options: FitOptions<'_>,
     ) -> Result<GbdtModel> {
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
+        let pool = ThreadPool::from_config_cached(&self.config.parallelism)?;
         self.fit_block_targets_with_pool(features, FloatSlice::F64(targets), options, &pool)
     }
 
@@ -633,7 +629,7 @@ impl GbdtBooster {
         targets: &[f32],
         options: FitOptions<'_>,
     ) -> Result<GbdtModel> {
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
+        let pool = ThreadPool::from_config_cached(&self.config.parallelism)?;
         self.fit_quantized_targets_with_pool(
             dataset,
             mappers,
@@ -681,7 +677,7 @@ impl GbdtBooster {
         targets: &[f64],
         options: FitOptions<'_>,
     ) -> Result<GbdtModel> {
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
+        let pool = ThreadPool::from_config_cached(&self.config.parallelism)?;
         self.fit_quantized_targets_with_pool(
             dataset,
             mappers,
@@ -939,7 +935,7 @@ impl GbdtBooster {
         additional_rounds: u32,
         options: FitOptions<'_>,
     ) -> Result<GbdtModel> {
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
+        let pool = ThreadPool::from_config_cached(&self.config.parallelism)?;
         self.fit_continue_targets_with_pool(
             prev_model,
             dataset,
@@ -982,7 +978,7 @@ impl GbdtBooster {
         additional_rounds: u32,
         options: FitOptions<'_>,
     ) -> Result<GbdtModel> {
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
+        let pool = ThreadPool::from_config_cached(&self.config.parallelism)?;
         self.fit_continue_targets_with_pool(
             prev_model,
             dataset,
@@ -2383,8 +2379,11 @@ impl GbdtModel {
     }
 
     fn predict_block_alloc(&self, view: RowBlockView<'_>, raw_margin: bool) -> Result<Vec<f64>> {
-        let work = view.n_rows().saturating_mul(self.num_trees().max(1));
-        if work < CONVENIENCE_PARALLEL_PREDICT_WORK {
+        if self.config.parallelism.num_threads == Some(1)
+            || !self
+                .ensemble
+                .would_parallelize_predict(view.n_rows(), 0..self.num_trees())
+        {
             let len = view
                 .n_rows()
                 .checked_mul(self.num_outputs())
@@ -2397,7 +2396,7 @@ impl GbdtModel {
                 .predict_block_seq_into(view, raw_margin, &mut out)?;
             return Ok(out);
         }
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
+        let pool = ThreadPool::from_config_cached(&self.config.parallelism)?;
         self.ensemble.predict_block(view, raw_margin, &pool)
     }
 }

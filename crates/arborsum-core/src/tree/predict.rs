@@ -26401,6 +26401,48 @@ impl TreeEnsemble {
         )
     }
 
+    /// Returns `true` iff batch prediction over `n_rows` and `tree_range` has sufficient work to
+    /// dispatch across multiple worker threads when given a multi-thread [`ThreadPool`].
+    ///
+    /// Matches [`Self::predict_block_into`] / [`Self::predict_block_with_range_into`] grain sizing
+    /// (`PARALLEL_FLAT_WORK_PER_THREAD` for [`FlatTree`] ensembles, `PARALLEL_EVAL_WORK` for
+    /// [`ObliviousTree`] ensembles) identically. Returns `false` for empty or out-of-bounds ranges.
+    #[must_use]
+    pub fn would_parallelize_predict(&self, n_rows: usize, tree_range: Range<usize>) -> bool {
+        if n_rows <= 1 || tree_range.start >= tree_range.end || tree_range.end > self.num_trees() {
+            return false;
+        }
+        let min_grain = match self.tree_storage() {
+            EnsembleTrees::Flat(all) => infer_flat_min_grain(n_rows, &all[tree_range]),
+            EnsembleTrees::Oblivious(_) => infer_min_grain(n_rows, tree_range.len()),
+        };
+        n_rows > min_grain.max(1)
+    }
+
+    /// Returns `true` iff [`Self::predict_leaf_matrix_into`] over `n_rows` would dispatch across
+    /// multiple worker threads when given a multi-thread [`ThreadPool`].
+    #[must_use]
+    pub fn would_parallelize_leaf_matrix(&self, n_rows: usize) -> bool {
+        let num_trees = self.num_trees();
+        if n_rows <= 1 || num_trees == 0 {
+            return false;
+        }
+        let min_grain = infer_min_grain(n_rows, num_trees);
+        n_rows > min_grain.max(1)
+    }
+
+    /// Returns `true` iff [`Self::predict_shared_topology_block_into`] over `n_rows` and
+    /// `n_logical_trees` (used by multiclass `K >= 3` forest classifiers) would dispatch across
+    /// multiple worker threads when given a multi-thread [`ThreadPool`].
+    #[must_use]
+    pub fn would_parallelize_shared_topology(&self, n_rows: usize, n_logical_trees: usize) -> bool {
+        if n_rows <= 1 || n_logical_trees == 0 {
+            return false;
+        }
+        let min_grain = infer_min_grain(n_rows, n_logical_trees);
+        n_rows > min_grain.max(1)
+    }
+
     /// Zero-allocation cache-tiled parallel batch inference for shared-topology multi-output
     /// ensembles (such as multiclass CART / Random Forest / ExtraTrees classifiers), bit-for-bit
     /// (`0` ULP) identical to [`Self::predict_shared_topology_block_seq_into`] and
@@ -30547,6 +30589,156 @@ end of trees
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn would_parallelize_helpers_match_inner_dispatch_epochs() {
+        let pool = ThreadPool::new(4).expect("4T pool");
+        let n_cols = 4usize;
+
+        // 1. FlatTree ensemble (`would_parallelize_predict` and `would_parallelize_leaf_matrix`).
+        let mut rng = Xoshiro256PlusPlus::from_seed(0x26_0001);
+        #[cfg(not(miri))]
+        let (n_flat_trees, test_rows): (usize, &[usize]) =
+            (100, &[1, 2, 7, 8, 16, 63, 64, 65, 100, 500, 583, 584, 900]);
+        #[cfg(miri)]
+        let (n_flat_trees, test_rows): (usize, &[usize]) = (4, &[1, 2, 16, 17, 32]);
+
+        let flat_trees: Vec<FlatTree> = (0..n_flat_trees)
+            .map(|_| build_random_numerical_tree(&mut rng, n_cols, 16))
+            .collect();
+        let flat_ens =
+            TreeEnsemble::try_new(n_cols, vec![0.0], PostTransform::Identity, flat_trees).unwrap();
+
+        assert!(!flat_ens.would_parallelize_predict(0, 0..n_flat_trees));
+        assert!(!flat_ens.would_parallelize_leaf_matrix(0));
+        assert!(!flat_ens.would_parallelize_shared_topology(0, 10));
+        assert!(!flat_ens.would_parallelize_predict(1000, 0..0));
+        assert!(!flat_ens.would_parallelize_predict(1000, 0..n_flat_trees + 1));
+
+        for &n_rows in test_rows {
+            let x = vec![0.25_f32; n_rows * n_cols];
+            let view = RowBlockView::from(RowMajorView::try_new(&x, n_rows, n_cols).unwrap());
+            let mut out = vec![0.0_f64; n_rows];
+
+            let before = pool.debug_dispatched_epoch();
+            flat_ens
+                .predict_block_into(view, false, &mut out, &pool)
+                .unwrap();
+            let dispatched = pool.debug_dispatched_epoch() > before;
+            assert_eq!(
+                flat_ens.would_parallelize_predict(n_rows, 0..n_flat_trees),
+                dispatched,
+                "FlatTree predict crossover mismatch at n_rows={n_rows}"
+            );
+
+            let mut leaves = vec![0u32; n_rows * n_flat_trees];
+            let before_l = pool.debug_dispatched_epoch();
+            flat_ens
+                .predict_leaf_matrix_into(view, &mut leaves, &pool)
+                .unwrap();
+            let dispatched_l = pool.debug_dispatched_epoch() > before_l;
+            assert_eq!(
+                flat_ens.would_parallelize_leaf_matrix(n_rows),
+                dispatched_l,
+                "FlatTree leaf_matrix crossover mismatch at n_rows={n_rows}"
+            );
+        }
+
+        // 2. ObliviousTree ensemble (`would_parallelize_predict`).
+        #[cfg(not(miri))]
+        let n_ob_trees = 64usize;
+        #[cfg(miri)]
+        let n_ob_trees = 4usize;
+        let ob_trees: Vec<ObliviousTree> = (0..n_ob_trees)
+            .map(|t| {
+                let splits = vec![
+                    ObliviousSplit::numerical((t % n_cols) as u32, 0.1, true),
+                    ObliviousSplit::numerical(((t + 1) % n_cols) as u32, 0.5, false),
+                ];
+                ObliviousTree::try_new(
+                    n_cols,
+                    &splits,
+                    &[0.1, -0.2, 0.3, -0.4],
+                    1,
+                    Vec::new(),
+                    None,
+                    None,
+                )
+                .unwrap()
+            })
+            .collect();
+        let ob_ens =
+            TreeEnsemble::from_oblivious(n_cols, vec![0.0], PostTransform::Identity, 1, ob_trees)
+                .unwrap();
+        for &n_rows in test_rows {
+            let x = vec![0.25_f32; n_rows * n_cols];
+            let view = RowBlockView::from(RowMajorView::try_new(&x, n_rows, n_cols).unwrap());
+            let mut out = vec![0.0_f64; n_rows];
+
+            let before = pool.debug_dispatched_epoch();
+            ob_ens
+                .predict_block_into(view, false, &mut out, &pool)
+                .unwrap();
+            let dispatched = pool.debug_dispatched_epoch() > before;
+            assert_eq!(
+                ob_ens.would_parallelize_predict(n_rows, 0..n_ob_trees),
+                dispatched,
+                "ObliviousTree predict crossover mismatch at n_rows={n_rows}"
+            );
+        }
+
+        // 3. Shared-topology multiclass (`would_parallelize_shared_topology`).
+        let n_classes = 3usize;
+        #[cfg(not(miri))]
+        let n_logical_trees = 32usize;
+        #[cfg(miri)]
+        let n_logical_trees = 4usize;
+        let mut mc_trees = Vec::with_capacity(n_logical_trees * n_classes);
+        let mut leaf_vectors = Vec::new();
+        let mut tree_offsets = Vec::with_capacity(n_logical_trees + 1);
+        for _ in 0..n_logical_trees {
+            tree_offsets.push(leaf_vectors.len());
+            let base = build_random_numerical_tree(&mut rng, n_cols, 4);
+            let nl = base.num_leaves() as usize;
+            for _ in 0..nl {
+                leaf_vectors.extend_from_slice(&[0.2, 0.5, 0.3]);
+            }
+            for _ in 0..n_classes {
+                mc_trees.push(base.clone());
+            }
+        }
+        let mc_ens = TreeEnsemble::try_new(
+            n_cols,
+            vec![0.0; n_classes],
+            PostTransform::Identity,
+            mc_trees,
+        )
+        .unwrap();
+        for &n_rows in test_rows {
+            let x = vec![0.25_f32; n_rows * n_cols];
+            let view = RowBlockView::from(RowMajorView::try_new(&x, n_rows, n_cols).unwrap());
+            let mut out = vec![0.0_f64; n_rows * n_classes];
+
+            let before = pool.debug_dispatched_epoch();
+            mc_ens
+                .predict_shared_topology_block_into(
+                    n_logical_trees,
+                    &leaf_vectors,
+                    &tree_offsets,
+                    false,
+                    view,
+                    &mut out,
+                    &pool,
+                )
+                .unwrap();
+            let dispatched = pool.debug_dispatched_epoch() > before;
+            assert_eq!(
+                mc_ens.would_parallelize_shared_topology(n_rows, n_logical_trees),
+                dispatched,
+                "shared_topology crossover mismatch at n_rows={n_rows}"
+            );
         }
     }
 }

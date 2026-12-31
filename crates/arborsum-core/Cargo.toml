@@ -10,9 +10,14 @@ readme = "README.md"
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = []
+rayon = ["dep:rayon"]
+
 [dependencies]
 linearspan-core.workspace = true
 linearspan-blas.workspace = true
+rayon = { workspace = true, optional = true }
 
 [lints]
 workspace = true

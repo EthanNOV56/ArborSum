@@ -33,6 +33,7 @@ arborsum-shap = { path = "crates/arborsum-shap", version = "0.3.0" }
 arborsum = { path = "crates/arborsum", version = "0.3.0" }
 linearspan-core = { version = "0.1.6", default-features = false }
 linearspan-blas = { version = "0.1.6", default-features = false, features = ["simd"] }
+rayon = "1.10"
 clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }

@@ -959,14 +959,60 @@ impl TreeShapExplainer {
         }
     }
 
+    /// Returns `true` iff [`Self::explain_block_into`] over `n_rows` would dispatch across
+    /// multiple worker threads when given a multi-thread [`ThreadPool`].
+    #[inline]
+    #[must_use]
+    pub fn would_parallelize(&self, n_rows: usize) -> bool {
+        if n_rows <= 1 {
+            return false;
+        }
+        let work_per_row = match self.resolved_algorithm() {
+            TreeShapAlgorithm::Auto | TreeShapAlgorithm::Linear => self.linear_work_per_row,
+            TreeShapAlgorithm::PathDependent => self.pd_work_per_row,
+        };
+        let min_grain = shap_min_grain(n_rows, work_per_row);
+        n_rows > min_grain.max(1)
+    }
+
+    /// Returns `true` iff [`Self::explain_interactions_block_into`] over `n_rows` would dispatch
+    /// across multiple worker threads when given a multi-thread [`ThreadPool`].
+    #[inline]
+    #[must_use]
+    pub fn would_parallelize_interactions(&self, n_rows: usize) -> bool {
+        let row_stride = self.num_outputs.saturating_mul(
+            self.n_features
+                .saturating_mul(self.n_features)
+                .saturating_add(1),
+        );
+        let align_rows = interaction_cache_line_align_rows(row_stride);
+        if n_rows <= align_rows {
+            return false;
+        }
+        let min_grain = shap_min_grain(n_rows, self.interaction_work_per_row);
+        n_rows > min_grain.max(1)
+    }
+
+    /// Pool-free sequential batch TreeSHAP explanation into caller-supplied `out`, allocating
+    /// only a 1-worker [`ShapWorkspace`].
+    pub fn explain_block_seq_into(&self, view: RowBlockView<'_>, out: &mut [f64]) -> Result<()> {
+        let pool_1t = ThreadPool::new(1)?;
+        let mut workspace = self.allocate_workspace(1)?;
+        self.explain_block_with_workspace_into(view, out, &mut workspace, &pool_1t)
+    }
+
     /// Parallel batch TreeSHAP explanation into caller-supplied `out`, allocating a temporary
-    /// [`ShapWorkspace`] once for `pool.num_threads()`.
+    /// [`ShapWorkspace`] sized to `1` slot below the parallel crossover or `pool.num_threads()`
+    /// above it.
     pub fn explain_block_into(
         &self,
         view: RowBlockView<'_>,
         out: &mut [f64],
         pool: &ThreadPool,
     ) -> Result<()> {
+        if !self.would_parallelize(view.n_rows()) || pool.num_threads() <= 1 {
+            return self.explain_block_seq_into(view, out);
+        }
         let mut workspace = self.allocate_workspace(pool.num_threads())?;
         self.explain_block_with_workspace_into(view, out, &mut workspace, pool)
     }
@@ -986,9 +1032,14 @@ impl TreeShapExplainer {
                 actual: view.n_cols(),
             });
         }
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
         let mut out = vec![0.0_f64; out_len];
-        self.explain_block_into(view, &mut out, &pool)?;
+        if self.config.parallelism.num_threads == Some(1) || !self.would_parallelize(view.n_rows())
+        {
+            self.explain_block_seq_into(view, &mut out)?;
+        } else {
+            let pool = ThreadPool::from_config_cached(&self.config.parallelism)?;
+            self.explain_block_into(view, &mut out, &pool)?;
+        }
         Ok(out)
     }
 
@@ -1395,9 +1446,15 @@ impl TreeShapExplainer {
             num_outputs: self.num_outputs,
         }
         .checked_buffer_len()?;
-        let pool = ThreadPool::from_config(&self.config.parallelism)?;
         let mut out = vec![0.0_f64; expected_len];
-        self.explain_interactions_block_into(view, &mut out, &pool)?;
+        if self.config.parallelism.num_threads == Some(1)
+            || !self.would_parallelize_interactions(view.n_rows())
+        {
+            self.explain_interactions_block_seq_into(view, &mut out)?;
+        } else {
+            let pool = ThreadPool::from_config_cached(&self.config.parallelism)?;
+            self.explain_interactions_block_into(view, &mut out, &pool)?;
+        }
         Ok(out)
     }
 
@@ -3376,8 +3433,14 @@ impl InterventionalTreeShapExplainer {
                 reason: format!("background size {n_bg} * {n_features} overflows usize"),
             })?;
 
-        let pool = ThreadPool::from_config(&parallelism)?;
-        validate_block_no_inf(background, &pool, CTX)?;
+        if parallelism.num_threads == Some(1)
+            || !arborsum_core::dataset::would_parallelize_validate_no_inf(background)
+        {
+            arborsum_core::validate_row_block_no_inf(background, None, CTX)?;
+        } else {
+            let pool = ThreadPool::from_config_cached(&parallelism)?;
+            validate_block_no_inf(background, &pool, CTX)?;
+        }
 
         // Materialize contiguous row-major `f64` background cache for fast O(1) inner-loop access.
         let mut background_f64 = vec![0.0_f64; total_cells];
@@ -3639,14 +3702,38 @@ impl InterventionalTreeShapExplainer {
         }
     }
 
+    /// Returns `true` iff [`Self::explain_block_into`] over `n_rows` would dispatch across
+    /// multiple worker threads when given a multi-thread [`ThreadPool`].
+    #[inline]
+    #[must_use]
+    pub fn would_parallelize(&self, n_rows: usize) -> bool {
+        if n_rows <= 1 {
+            return false;
+        }
+        let min_grain = shap_min_grain(n_rows, self.work_per_row);
+        n_rows > min_grain.max(1)
+    }
+
+    /// Pool-free sequential batch interventional TreeSHAP explanation into `out`, allocating
+    /// only a 1-worker [`ShapWorkspace`].
+    pub fn explain_block_seq_into(&self, view: RowBlockView<'_>, out: &mut [f64]) -> Result<()> {
+        let pool_1t = ThreadPool::new(1)?;
+        let mut workspace = self.allocate_workspace(1)?;
+        self.explain_block_with_workspace_into(view, out, &mut workspace, &pool_1t)
+    }
+
     /// Parallel batch interventional explanation into caller-supplied `out`, allocating a
-    /// temporary [`ShapWorkspace`] once for `pool.num_threads()`.
+    /// temporary [`ShapWorkspace`] sized to `1` slot below the parallel crossover or
+    /// `pool.num_threads()` above it.
     pub fn explain_block_into(
         &self,
         view: RowBlockView<'_>,
         out: &mut [f64],
         pool: &ThreadPool,
     ) -> Result<()> {
+        if !self.would_parallelize(view.n_rows()) || pool.num_threads() <= 1 {
+            return self.explain_block_seq_into(view, out);
+        }
         let mut workspace = self.allocate_workspace(pool.num_threads())?;
         self.explain_block_with_workspace_into(view, out, &mut workspace, pool)
     }
@@ -3666,9 +3753,13 @@ impl InterventionalTreeShapExplainer {
             n_features: self.n_features,
         }
         .checked_multi_output_buffer_len(self.num_outputs)?;
-        let pool = ThreadPool::from_config(&self.parallelism)?;
         let mut out = vec![0.0_f64; out_len];
-        self.explain_block_into(view, &mut out, &pool)?;
+        if self.parallelism.num_threads == Some(1) || !self.would_parallelize(view.n_rows()) {
+            self.explain_block_seq_into(view, &mut out)?;
+        } else {
+            let pool = ThreadPool::from_config_cached(&self.parallelism)?;
+            self.explain_block_into(view, &mut out, &pool)?;
+        }
         Ok(out)
     }
 

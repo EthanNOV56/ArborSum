@@ -59,7 +59,7 @@ pub use dataset::{
     RowMajorSubFeatureSpec, RowMajorView, build_efb_bundles, check_slice_shape, decode_bundle_bin,
     encode_bundle_bin, validate_col_major_no_inf, validate_csr_no_inf, validate_finite_slice_f32,
     validate_finite_slice_f64, validate_row_block_no_inf, validate_row_major_no_inf,
-    validate_slice_no_inf,
+    validate_slice_no_inf, would_parallelize_validate_no_inf,
 };
 pub use error::{ArborError, Result};
 pub use kernels::{
@@ -141,7 +141,8 @@ pub use kernels::{
     weighted_mean_f64_deterministic, xendcg_query_rng,
 };
 pub use parallel::{
-    CacheLineAligned, CachePadded, CpuTopology, DEFAULT_SPIN_ITERS, MAX_POOL_THREADS, ThreadPool,
+    CacheLineAligned, CachePadded, CpuTopology, DEFAULT_SPIN_ITERS, MAX_POOL_THREADS,
+    ParallelBackend, ThreadPool, in_outer_rayon_worker, is_in_parallel_worker,
 };
 pub use partition::{
     BundledSubFeatureWindow, DataPartition, FeatureSplit, NodeRange, PartitionBackend,
